@@ -53,7 +53,7 @@ later tool across restarts.
 ## What this does not fix
 
 - **Trust on first use.** The first registration of a name is believed. Whoever registers first,
-  before the real server, sets the pin. Identity (2.6.x) is what could say who that was.
+  before the real server, sets the pin. Identity (2.7.x) is what could say who that was.
 - **A swap by daimon itself.** A repair trusts daimon at that moment. A client's own pins stay the
   check on that, which is why this adds a source of repair and does not replace them.
 
@@ -100,5 +100,5 @@ t-ron could not be linked until 2.2.5: t-ron and nein both defined `agent_policy
 `policy_engine_new`, in one global scope. The first was a compile error by arity, and the second, alone, would
 have put nein's vec where `policy_check` reads a hashmap. daimon pins t-ron 2.2.5, which renames its two.
 
-This is not 2.6.x's caller identity. A token means something on this route and in a manifest, and every
+This is not 2.7.x's caller identity. A token means something on this route and in a manifest, and every
 other route still answers whoever reaches it.

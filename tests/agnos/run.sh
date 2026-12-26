@@ -24,18 +24,19 @@ set -u
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
 # The releases --release boots (2.4.1). agnos moved 1.57.5 -> 1.57.14 at 2.4.4, whose
-# 1.57.7 is the first that can listen on loopback only, and to 1.57.17 at 2.5.4, the
-# first whose rename#31 replaces a file: a store written twice needs it. gnoboot moved
-# 0.7.2 -> 0.9.0 at 2.5.4. Move a pin by changing the version and its SHA-256 together,
-# from the release's own SHA256SUMS.
-AGNOS_RELEASE=1.57.17
-AGNOS_RELEASE_SHA256=eeba53f48b3bb99ef6f3d76986f465231cafcf39e460bf44b5bd8da17ebba05b
+# 1.57.7 is the first that can listen on loopback only, to 1.57.17 at 2.5.4, the
+# first whose rename#31 replaces a file: a store written twice needs it, and to 1.58.2
+# at 2.6.0. The power source needs 1.57.18, and 1.58.0 made room for 48 processes.
+# gnoboot moved 0.7.2 -> 0.9.0 at 2.5.4. Move a pin by changing the version and its
+# SHA-256 together, from the release's own SHA256SUMS.
+AGNOS_RELEASE=1.58.2
+AGNOS_RELEASE_SHA256=221512ca6b557c13305c8a2c6f1ae2265c0825b6777e19c582152c87989a5404
 GNOBOOT_RELEASE=0.9.0
 GNOBOOT_RELEASE_SHA256=76999a8255768d5c4cd6ad6fee899f0dee681f1f82c34ef320002ac05a5f8cda
 KERNEL=${AGNOS_KERNEL:-$ROOT/../agnos/build/agnos}
 GNOBOOT=${GNOBOOT_EFI:-$ROOT/../gnoboot/build/BOOTX64.EFI}
 WORK=$ROOT/build/agnos-guest
-TIMEOUT=${GUEST_TIMEOUT:-240}
+TIMEOUT=${GUEST_TIMEOUT:-360}
 
 # fetch URL FILE SHA256: download FILE unless it is already there with that hash.
 fetch() {
@@ -83,8 +84,8 @@ cp "$WORK/agent_system" "$WORK/seed/agents/agnos-agent-system-agent"
 cp "$WORK/agent_service" "$WORK/seed/agents/agnos-agent-service-agent"
 # 2.5.5: a consumer and a t-ron policy, so the gate runs on the real kernel. The
 # client presents the token whose digest this is.
-mkdir -p "$WORK/seed/d/mcp"
-printf 'guest\t%s\n' "$(printf 'guest-token' | sha256sum | cut -d' ' -f1)" > "$WORK/seed/d/mcp/consumers"
+mkdir -p "$WORK/seed/d" "$WORK/seed/var/lib/agnos/mcp"
+printf 'guest\t%s\n' "$(printf 'guest-token' | sha256sum | cut -d' ' -f1)" > "$WORK/seed/var/lib/agnos/mcp/consumers"
 printf '[agent."guest"]\nallow = ["mcp_accept.*"]\n' > "$WORK/seed/d/p"
 # 2.5.6: a table of word vectors, built on the host by the same code, so the guest
 # ranks by meaning on the real kernel. "helper" is near the fixtures' "agent".

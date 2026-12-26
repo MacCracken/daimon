@@ -8,7 +8,7 @@
 # is in docs/guides/api.md. A file's identity is its absolute path.
 #
 # ⛔ NOTHING IS INDEXED UNLESS THE OPERATOR NAMED A ROOT (`serve --index-root`).
-# The HTTP API has no caller authentication until roadmap 2.6.x, so whatever this
+# The HTTP API has no caller authentication until roadmap 2.7.x, so whatever this
 # holds, any local process can read: the same exposure that keeps the agent
 # memory API without a route. A disk-wide index of every user's file names,
 # offered by default, would be a disclosure. With no root the index is `none`,
@@ -18,8 +18,9 @@
 # ON THE LOOP, IN SLICES. daimon is one thread (ADR-006), and a handler that
 # blocks holds everything. Each slice stops at FILES_SLICE_MS, or at a count of
 # steps should a clock stand still (agnos, daimon_now_ms). A thread would arm the
-# heap lock for good, and a child would take one of agnos's 16 process slots for
-# as long as a walk lasts, and could not pause as simply as not stepping.
+# heap lock for good, and a child would take one of agnos's 48 process slots (16
+# before agnos 1.58.0) for as long as a walk lasts, and could not pause as simply
+# as not stepping.
 #
 # NOTHING HERE ALLOCATES PER FILE. alloc never frees, so an index that re-walked
 # through it would grow daimon for as long as it ran. All of it is reserved when
@@ -68,7 +69,7 @@ var FILES_SMART_NAME_MAX = 64;
 var FILES_QUERY_MAX = 1024;
 var FILES_RATING_MAX = 5;
 #ifdef CYRIUS_TARGET_AGNOS
-var FILES_PAGE_BYTES = 8192;      # an answer is written 512 bytes at a time there, holding the loop
+var FILES_PAGE_BYTES = 8192;      # the loop waits while it is written: 8 KB in 11 ms under QEMU, 48 KB in 64
 #else
 var FILES_PAGE_BYTES = 65536;
 #endif
@@ -1114,9 +1115,29 @@ fn _fx_job_finish(g) {
     return 0;
 }
 
-# Battery status files, found once. agnos has no such source yet, so its power
-# stays unknown, and a walk runs (filed with agnos, 2026-11-06).
+# What agnos's power_source says, as a _fx_power_state. The low byte is the state and
+# the bits above it say how it was found. Below 0 is a kernel without the call (before
+# 1.57.18). A machine that may have a battery is 0, cannot say, and its walks run.
+fn _fx_power_word(w) {
+    if (w < 0) { return 0; }
+    var state = w & 255;
+    if ((state == 1) || (state == 2)) { return state; }
+    return 0;
+}
+
+# What a poll found: a walk waits on battery only.
+fn _fx_power_set(state) {
+    _fx_power_state = state;
+    _fx_paused = 0;
+    if (state == 2) { _fx_paused = 1; }
+    return 0;
+}
+
+# Battery status files, found once. agnos has no files for it: the kernel is asked.
 fn _fx_power_find() {
+    #ifdef CYRIUS_TARGET_AGNOS
+    _fx_power_state = _fx_power_word(sys_power_source());
+    #endif
     #ifndef CYRIUS_TARGET_AGNOS
     var base = str_from("/sys/class/power_supply");
     var names = vec_new();
@@ -1149,6 +1170,10 @@ fn files_power_use(path) {
 
 fn _fx_power_poll(now) {
     _fx_power_next = now + FILES_POWER_POLL_MS;
+    #ifdef CYRIUS_TARGET_AGNOS
+    _fx_power_set(_fx_power_word(sys_power_source()));
+    return 0;
+    #endif
     if (vec_len(_fx_power_files) == 0) { _fx_paused = 0; return 0; }
     var discharging = 0;
     var b: u8[16];
@@ -1160,8 +1185,8 @@ fn _fx_power_poll(now) {
         }
         i = i + 1;
     }
-    if (discharging == 1) { _fx_power_state = 2; _fx_paused = 1; }
-    else { _fx_power_state = 1; _fx_paused = 0; }
+    if (discharging == 1) { _fx_power_set(2); }
+    else { _fx_power_set(1); }
     return 0;
 }
 
@@ -1417,10 +1442,19 @@ fn files_rate(path_c, rating, sb) {
 
 # A journal line. 1, or 0 for one that cannot be read.
 fn _fx_meta_line(line, len) {
+    # A smart folder saved before 2.6.0 can hold a query with bytes that are not UTF-8.
+    # A query is percent-encoded text, so spelled that way it asks the same thing. No
+    # other line can hold one: paths, tags and names were always checked.
+    var spelled = json_percent_raw(line, len);
+    if (spelled != 0) {
+        line = str_data(spelled);
+        len = str_len(spelled);
+    }
     var root = bayan_json_v_parse_buf(line, len);
     if (root == 0) { return 0; }
     if (bayan_json_v_is_obj(root) == 0) { return 0; }
     var sv = bayan_json_v_obj_get_by_cstr(root, "s");
+    if ((spelled != 0) && (sv == 0)) { return 0; }
     if (sv != 0) {
         if (bayan_json_v_is_str(sv) == 0) { return 0; }
         var qv = bayan_json_v_obj_get_by_cstr(root, "q");

@@ -187,10 +187,10 @@ fn daimon_reap_code(pid) {
 # trail VULN-004 records.)
 # ⛔ pid <= 0 is refused: kill(0, sig) signals daimon's whole process group,
 # daimon included, and kill(-1, sig) every process daimon may signal.
-# agnos (2.4.0): kill#16, allowed for daimon's own children. It records the
-# signal as PENDING and nothing more: an agent sees it by reading a signalfd,
-# and no signal ends, stops or continues a process there yet (filed with agnos,
-# 2026-09-23). So a stop can only ask.
+# agnos (2.4.0): kill#16, allowed for daimon's own children. SIGKILL ends the
+# process, SIGSTOP stops it and SIGCONT continues it since agnos 1.57.7. Any other
+# signal is only recorded as pending, SIGTERM included: an agent sees it by reading
+# a signalfd, so SIGTERM asks and never ends.
 fn daimon_signal(pid, sig) {
     if (pid <= 0) { return 0 - 1; }
     #ifdef CYRIUS_TARGET_AGNOS
@@ -206,6 +206,16 @@ fn daimon_signal(pid, sig) {
     #endif
 }
 
+# What agnos answered to a signal for a tree, as daimon_signal_tree's result. -2 is not
+# a failure: it is a stop that passed over a process, and the agent and the others ARE
+# stopped. agnos does not stop a program its parent waits for in the foreground
+# (execwait#37), so an agent that is running one that way answers it every time. On
+# every target, so that every target's tests can check it.
+fn _daimon_tree_result(r) {
+    if (r == 0 - 2) { return 1; }
+    return r;
+}
+
 # Signal an agent and everything in its process group (2.3.4). The agent is its
 # group's leader (src/agent.cyr _agent_child), so kill(-pid) also reaches the
 # processes it started, which a stop used to leave running. The leader itself
@@ -215,15 +225,20 @@ fn daimon_signal(pid, sig) {
 #
 # The group's id cannot be reused while daimon holds the leader unreaped (the
 # kernel keeps a pgid's number alive), and daimon signals only before reaping.
-# agnos has no process groups (asked for with the 2026-09-23 filing): the agent
-# alone.
+# agnos has no process groups. Its kill#16 takes KILL_TREE instead (1.57.7, adopted
+# in 2.6.0): the agent and every descendant, in one step of the kernel. A process
+# whose own parent has already gone is no descendant any more, and is not reached.
+# There the result can also be 1: the agent has the signal, and so has all it started
+# but a process that cannot be stopped (_daimon_tree_result).
 fn daimon_signal_tree(pid, sig) {
     if (pid <= 0) { return 0 - 1; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    return _daimon_tree_result(sys_kill_tree(pid, sig));
+    #else
     var r = daimon_signal(pid, sig);
-    #ifndef CYRIUS_TARGET_AGNOS
     sys_kill(0 - pid, sig);
-    #endif
     return r;
+    #endif
 }
 
 # Wait for a child to exit, bounded. Returns 1 if reaped, 0 if it outlived the
@@ -278,30 +293,51 @@ fn daimon_now_ms() {
 # read); 0 on other targets, where it is clock_now_ms.
 fn daimon_clock_source() { return _daimon_clock_src; }
 
+# A read that never waits, from a pipe: bytes read, 0 once every writer is gone,
+# -DAIMON_EAGAIN while it is empty with a writer, other negatives for errors.
+# Linux: the descriptor is O_NONBLOCK already. agnos has no such flag on a
+# descriptor: sys_read_nb is read#5 with a4 = 1 (2.4.4). Since agnos 1.57.8 a read
+# with a4 = 0, which sys_read passes, waits on an empty pipe.
+var DAIMON_EAGAIN = 11;             # asm-generic/errno-base.h, both arches
+
+fn daimon_pipe_read(fd, buf, len) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    var n = sys_read_nb(fd, buf, len);
+    if (n == 0 - 2) { return 0 - DAIMON_EAGAIN; }   # pipe_read: empty, a writer still open
+    #else
+    var n = sys_read(fd, buf, len);
+    while (n == 0 - 4) { n = sys_read(fd, buf, len); }   # EINTR
+    #endif
+    return n;
+}
+
+# One write of up to `n` bytes that waits no longer than `ms`: what was taken, 0 when
+# nothing was, or a negative for an error. Linux: the wait is the socket's SO_SNDTIMEO.
+# agnos: sock_send_dl#109 bounds the call (1.57.13). A refusal by a kernel before that
+# reads the same as one for a dead connection, so the stdlib's own write is asked next:
+# it uses sock_send#48, and fails at once when the connection is dead.
+fn _daimon_write_some(fd, buf, n, ms) {
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (_agnos_is_sock_fd(fd) == 1) {
+        var c = _agnos_fd_conn(fd);
+        if (c < 0) { return 0 - 1; }
+        if (ms < 1) { ms = 1; }            # 0 would mean no bound at all
+        var r = sys_sock_send_dl(c, buf, n, ms * 1000);
+        if (r >= 0) { return r; }
+    }
+    #endif
+    return sys_write(fd, buf, n);
+}
+
 # Write all `n` bytes of `buf` to `fd`, waiting (daimon_yield_ms) while a write
 # takes nothing, until `deadline` (daimon_now_ms). 0 when all were written, -1
-# on an error or at the deadline. 2.4.1. On agnos every answer daimon sends goes
-# through here (http_send_response), because of two limits there:
-# - a detached call's pipe is a 4080-byte ring, and a write into a full one
-#   returns 0 until the loop has read from it;
-# - a TCP connection's receive ring is 2048 bytes, and sock_send#48 holds the CPU
-#   while it waits for room. One larger write to a process on the same machine
-#   never finishes, because that process cannot run to drain it. Measured: a
-#   GET /v1/agents with a 2389-byte body stopped the guest (filed with agnos,
-#   2026-09-23).
-# So on agnos it writes at most DAIMON_WRITE_PIECE bytes at a time and yields
-# for DAIMON_WRITE_GAP_MS between writes: a receiver that is reading keeps up.
-# One that is not can still stop the machine; only agnos can fix that.
-# Through 2.4.2 the pieces were 1 KB with one pause between them, and a slow guest
-# outran that: with QEMU held to 30% of a CPU, the QEMU monitor caught daimon in
-# sock_send's wait (hlt-paced, preemption held) with the first 1 KB piece of a
-# relayed answer, the test client not having drained the one before. One pause
-# gives each ready process one turn, and the relay sent its next read at once.
-# 512 bytes a piece leaves the 2048-byte ring room for four; the gap is several
-# rounds of the scheduler, not one; and the relay waits it between reads too.
-var DAIMON_WRITE_PIECE = 512;
-var DAIMON_WRITE_MAX = 65536;     # Linux: the most one write offers
-var DAIMON_WRITE_GAP_MS = 1;
+# on an error or at the deadline. 2.4.1. Every answer daimon sends goes through
+# here (http_send_response).
+# Through 2.5.6 agnos wrote 512 bytes at a time, 1 ms apart. sock_send#48 held the CPU
+# while it waited for room in the 2048-byte receive ring at the other end, so one
+# larger write to a process on the same machine never finished. Since agnos 1.57.7 it
+# waits as Linux does, holding up only its caller, and an answer is one write again.
+var DAIMON_WRITE_MAX = 65536;     # the most one write offers
 
 # agnos: a blocking socket read (sandhi's client, in a detached call's child) is
 # the stdlib's _agnos_sock_recv_block. Through cyrius 6.6.6 its 6000-pause backstop
@@ -314,24 +350,16 @@ fn daimon_write_all(fd, buf, n, deadline) {
     var off = 0;
     while (off < n) {
         var want = n - off;
-        #ifdef CYRIUS_TARGET_AGNOS
-        if (want > DAIMON_WRITE_PIECE) { want = DAIMON_WRITE_PIECE; }
-        #else
         # A bound for each write as well as for the answer: one large write on a
         # stream can stay in the kernel for as long as its peer keeps taking bytes.
         if (want > DAIMON_WRITE_MAX) { want = DAIMON_WRITE_MAX; }
-        #endif
-        var w = sys_write(fd, buf + off, want);
+        var w = _daimon_write_some(fd, buf + off, want, deadline - daimon_now_ms());
         if (w == 0 - 4) { w = 0; }   # EINTR: as if nothing was taken
         if (w > 0) {
             off = off + w;
-            #ifdef CYRIUS_TARGET_AGNOS
-            if (off < n) { daimon_yield_ms(DAIMON_WRITE_GAP_MS); }   # the receiver's turns
-            #else
             # Progress restarts a socket's SO_SNDTIMEO, so it says nothing about how
             # long the whole answer has held the loop. This does.
             if ((off < n) && (daimon_now_ms() > deadline)) { return 0 - 1; }
-            #endif
         } elif (w == 0) {
             if (daimon_now_ms() > deadline) { return 0 - 1; }
             daimon_yield_ms(1);
@@ -360,12 +388,11 @@ fn daimon_reap_within(pid, ms) {
 }
 
 # Let about `ms` milliseconds pass without keeping other processes off the CPU
-# (2.4.0). Linux: nanosleep. agnos: its sleep_ms#41 (which the peer's
-# sys_nanosleep and chrono's sleep_ms both call) disables preemption for the
-# whole sleep, so nothing else runs meanwhile — measured in the agnos guest
+# (2.4.0). Linux: nanosleep. agnos: through 1.57.6 its sleep_ms#41 (which the
+# peer's sys_nanosleep and chrono's sleep_ms both call) disabled preemption for the
+# whole sleep, so nothing else ran meanwhile — measured in the agnos guest
 # test: the agents a stop was waiting for did not run until it gave up. pause#14
 # yields to a ready process first, and otherwise halts until the next tick.
-# (Filed with agnos, 2026-09-23.)
 fn daimon_yield_ms(ms) {
     if (ms <= 0) { return 0; }
     #ifdef CYRIUS_TARGET_AGNOS
@@ -387,22 +414,20 @@ fn daimon_yield_ms(ms) {
 # from "the peer is 0.0.0.0", and callers must treat it as "unidentified", not
 # as "allow".
 #
-# agnos exposes no getpeername: `sock_accept` (#57) hands back a raw conn_id
-# (0..7) and the kernel keeps the address behind it. So the per-IP bucket has
-# no key there, and `rate_check` falls back to a SHARED bucket rather than
-# waving the request through — see src/server.cyr. Silently allowing everyone
-# is exactly the VULN-009 shape 2.1.6 fixed for aarch64, and it must not come
-# back through a different door.
+# `rate_check` puts such a peer in a SHARED bucket rather than waving the request
+# through (src/server.cyr). Silently allowing everyone is exactly the VULN-009
+# shape 2.1.6 fixed for aarch64.
+#
+# agnos: the stdlib's getpeername reads sock_peer#106 (agnos 1.57.7), in the same
+# sockaddr_in form. Through 2.5.6 daimon did not ask, and every client there shared
+# the one bucket. The wire drops 127/8 as a source, so 127.0.0.1 is a local client.
 fn daimon_peer_ip(cfd) {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return 0;
-    #else
-    var addr_buf = alloc(32);   # sockaddr_in = 16 bytes, pad
-    var addr_len = alloc(8);
-    store32(addr_len, 16);
-    var r = sys_getpeername(cfd, addr_buf, addr_len);
+    # On the stack: the heap is never freed, and this runs for every request.
+    var addr_buf: u8[32];       # sockaddr_in = 16 bytes, pad
+    var addr_len: i32[2];
+    store32(&addr_len, 16);
+    var r = sys_getpeername(cfd, &addr_buf, &addr_len);
     if (r < 0) { return 0; }
     # sockaddr_in: family(2) + port(2) + addr(4) — IP at offset 4
-    return load32(addr_buf + 4);
-    #endif
+    return load32(&addr_buf + 4);
 }

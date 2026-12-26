@@ -128,23 +128,15 @@ fn _c_upstream_request(conn, ms) {
     return 0 - 1;
 }
 
-# Send `n` bytes on `conn` in pieces of at most 512 bytes, 20 ms apart. A
-# connection's receive ring on agnos is 2048 bytes, and sock_send#48 holds the
-# CPU while it waits for room (filed with agnos, 2026-09-23): a piece the
-# receiver has no room for stops the machine, because the receiver cannot run to
-# drain its ring. Through 2.4.2 this sent 1 KB pieces with one pause between,
-# and that was not enough when the guest ran slowly. With QEMU held to 30% of a
-# CPU, the QEMU monitor caught this process in sock_send's wait with the second
-# 1 KB piece of its 9 KB answer, daimon's child not having drained the first.
-fn _c_send_paced(conn, buf, n) {
+# Send `n` bytes on `conn`, all at once. Through 2.5.6 this went 512 bytes at a time,
+# 20 ms apart: a connection's receive ring on agnos is 2048 bytes, and before 1.57.7 a
+# send the receiver had no room for held the CPU, so the receiver never drained it.
+fn _c_send_all(conn, buf, n) {
     var off = 0;
     while (off < n) {
-        var want = n - off;
-        if (want > 512) { want = 512; }
-        var w = syscall(SYS_SOCK_SEND, conn, buf + off, want);
+        var w = syscall(SYS_SOCK_SEND, conn, buf + off, n - off);
         if (w <= 0) { return 0 - 1; }
         off = off + w;
-        if (off < n) { _c_wait_ms(20); }
     }
     return 0;
 }
@@ -168,12 +160,12 @@ fn _c_upstream_answer(conn, id, len) {
     str_builder_add_int(hb, str_len(body));
     str_builder_add_cstr(hb, "\r\nConnection: close\r\n\r\n");
     var head = str_builder_build(hb);
-    _c_send_paced(conn, str_data(head), str_len(head));
-    _c_send_paced(conn, str_data(body), str_len(body));
+    _c_send_all(conn, str_data(head), str_len(head));
+    _c_send_all(conn, str_data(body), str_len(body));
     return 0;
 }
 
-# Let `ms` pass, yielding (pause#14; sleep_ms#41 would hold the CPU).
+# Let `ms` pass, yielding (pause#14; through agnos 1.57.6 sleep_ms#41 held the CPU).
 fn _c_wait_ms(ms) {
     var t0 = _c_now_ms();
     while (_c_now_ms() - t0 < ms) { sys_pause(); }
@@ -253,8 +245,23 @@ fn _c_whole_of(buf, n) {
 
 fn _c_whole() { return _c_whole_of(_c_resp, _c_resp_n); }
 
-# One request on a fresh connection. Returns the status code, or -1.
+var _c_requests = 0;
+
+# One request, asked again while the answer is 429. daimon allows a client 120 requests a
+# minute, and on a slow machine the polls below can come to more (2.6.0).
 fn _c_req(method, path, body) {
+    var t0 = _c_now_ms();
+    var st = _c_req_once(method, path, body);
+    while (st == 429 && _c_now_ms() - t0 < 70000) {
+        _c_wait_ms(2000);
+        st = _c_req_once(method, path, body);
+    }
+    return st;
+}
+
+# One request on a fresh connection. Returns the status code, or -1.
+fn _c_req_once(method, path, body) {
+    _c_requests = _c_requests + 1;
     var conn = _c_open(method, path, body);
     if (conn < 0) {
         _c_resp_n = 0;
@@ -329,7 +336,7 @@ _c_check(hs == 200, "health answers 200");
 _c_check(_c_req("POST", "/v1/agents", "{\"name\":\"w1\"}") == 201, "an agent registers");
 _c_check(_c_req("POST", "/v1/agents/1/start", "") == 200, "it starts (spawn_path on agnos)");
 _c_check(_c_has("\"status\":2") == 1, "... RUNNING");
-_c_check(_c_has("\"limits_enforced\":false") == 1, "... and says its limits are not enforced");
+_c_check(_c_has("\"limits_enforced\":true") == 1, "... under its limits (2.6.0)");
 # The agent sends its frame once it runs: take the queue until it holds it.
 var tk = 0;
 var got = 0;
@@ -341,7 +348,17 @@ while (got == 0 && _c_now_ms() - t_msg < 20000) {
 _c_check(tk == 200, "its queue is taken");
 _c_check(got == 1, "... holding the frame it sent on its channel");
 _c_check(_c_has("\"source\":\"1\"") == 1, "... from the agent itself");
-_c_check(_c_req("POST", "/v1/agents/1/pause", "") == 501, "pause answers 501 on agnos");
+# What it wrote, captured (2.6.0): its argv is the first thing it prints.
+var ow = 0;
+var t_out = _c_now_ms();
+while (ow == 0 && _c_now_ms() - t_out < 20000) {
+    if (_c_req("GET", "/v1/agents/1/output", "") == 200 && _c_has("--agent-name w1 (argc 5)") == 1) { ow = 1; }
+    else { _c_wait_ms(100); }
+}
+_c_check(ow == 1, "its output is served");
+_c_check(_c_req("POST", "/v1/agents/1/pause", "") == 200 && _c_has("\"status\":3") == 1,
+  "it is paused (2.6.0; 501 before)");
+_c_check(_c_req("POST", "/v1/agents/1/resume", "") == 200 && _c_has("\"status\":2") == 1, "... and resumed");
 _c_check(_c_req("POST", "/v1/agents/1/stop", "") == 200, "stop answers (deferred, the loop steps it)");
 _c_check(_c_has("\"status\":5") == 1, "... STOPPED");
 _c_check(_c_has("\"exit_code\":0") == 1, "... with the agent's own exit code");
@@ -497,6 +514,7 @@ while ((fx_up == 0) && (_c_now_ms() - fx_t < 30000)) {
 _c_check(fx_up == 1, "the file index comes to fresh on agnos");
 _c_check(_c_has("\"files\":3") == 1, "... holding the three agent fixtures");
 _c_check(_c_has("\"persisted\":true") == 1, "... and kept in the data directory");
+_c_check(_c_has("\"power\":\"mains\"") == 1, "... and says the machine is on mains power (power_source#114)");
 _c_check(_c_req("GET", "/v1/files?limit=10", "") == 200 && _c_has("/agents/agnos-agent-user-agent") == 1,
   "the files answer with their paths");
 _c_check(_c_has("\"size\":0") == 0, "... and lstat#102's sizes");
@@ -546,9 +564,8 @@ _c_check(_c_req("GET", "/v1/mcp/tools", "") == 200 && _c_has("\"pin_state\":\"ac
   "... and nobody else does");
 
 # --- an answer larger than a connection's 2 KB receive ring (2.4.1) ------------
-# One write of it would stop the guest: sock_send#48 holds the CPU while it waits
-# for room this client cannot make without running. daimon writes in 1 KB pieces
-# and yields between them. Measured before that: this GET never returned.
+# Before agnos 1.57.7 one write of it stopped the guest (this GET never returned), and
+# daimon wrote it in pieces. Since 2.6.0 it is one write.
 var ra = 0;
 var rk = 0;
 while (rk < 20) {
@@ -557,8 +574,47 @@ while (rk < 20) {
 }
 var ls = _c_req("GET", "/v1/agents", "");
 _c_check(ra == 20 && ls == 200 && _c_resp_n > 2048 && _c_resp_n == _c_whole(),
-  "a 2 KB+ answer arrives whole (daimon writes it in pieces)");
+  "a 2 KB+ answer arrives whole");
 _c_check(_c_req("GET", "/v1/health", "") == 200, "health still answers");
+
+# --- a connection belongs to the process that made it (agnos 1.57.7) ------------
+# The table of 8 is the machine's, and daimon's listener is in it. Before that kernel
+# any process could read or close every connection (agnos audit AG-1).
+var fr = 0;
+var fid = 0;
+while (fid < 8) {
+    var peek: u8[8];
+    if (syscall(SYS_SOCK_RECV, fid, &peek, 8) == 0 - 1) { fr = fr + 1; }
+    if (syscall(SYS_SOCK_CLOSE, fid) == 0 - 1) { fr = fr + 1; }
+    fid = fid + 1;
+}
+_c_check(fr == 16, "no connection of another process can be read or closed");
+_c_check(_c_req("GET", "/v1/health", "") == 200, "... and daimon's listener still answers");
+
+# --- the rate limit is each address's own (2.6.0) --------------------------------
+# daimon knows this client's address since sock_peer#106: 120 requests a minute, as on
+# Linux, for all that come from 127.0.0.1. Before, every client together had 960.
+# 245 requests in under a minute fall into two windows at most, so one holds more than
+# 120. A machine too slow for that shows nothing here, and tests/agnos/guest.cyr reads
+# the address itself.
+var burst = 0;
+var limited = 0;
+var t_b = _c_now_ms();
+while (burst < 245 && limited == 0) {
+    burst = burst + 1;
+    if (_c_req_once("GET", "/v1/health", "") == 429) { limited = 1; }
+}
+var b_ms = _c_now_ms() - t_b;
+_c_check(limited == 1 || b_ms >= 60000, "past 120 requests in a minute from one address, the answer is 429");
+var rl = str_builder_new();
+str_builder_add_cstr(rl, "\nCLIENT requests: ");
+str_builder_add_int(rl, _c_requests);
+str_builder_add_cstr(rl, " in all, ");
+str_builder_add_int(rl, burst);
+str_builder_add_cstr(rl, " in the last burst, which took ");
+str_builder_add_int(rl, b_ms);
+str_builder_add_cstr(rl, " ms\n");
+_c_put(str_data(str_builder_build(rl)));
 
 _c_put("CLIENT ");
 fmt_int(_c_total - _c_fail);

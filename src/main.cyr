@@ -192,7 +192,7 @@ fn main() {
                 }
                 elif (streq(arg, "--index-root") == 1) {
                     # 2.5.4: a directory the file index may cover. None by default:
-                    # the API has no caller authentication until roadmap 2.6.x.
+                    # the API has no caller authentication until roadmap 2.7.x.
                     argi = argi + 1;
                     if (argi >= argc()) {
                         println("serve: --index-root needs a directory");
@@ -267,7 +267,7 @@ fn main() {
                 }
                 elif (streq(arg, "--mcp-pin-accept") == 1) {
                     # 2.5.4: reopens POST /v1/mcp/tools/{name}/accept, which is
-                    # refused until callers are identified (roadmap 2.6.x).
+                    # refused until callers are identified (roadmap 2.7.x).
                     _mcp_pin_accept_enabled = 1;
                 }
                 elif (streq(arg, "--agent-output") == 1) {
@@ -278,18 +278,7 @@ fn main() {
                         return 1;
                     }
                     if (streq(argv(argi), "inherit") == 1) { agent_set_output_mode(AGENT_OUTPUT_INHERIT); }
-                    elif (streq(argv(argi), "capture") == 1) {
-                        #ifdef CYRIUS_TARGET_AGNOS
-                        # 2.4.0: refused, not ignored. spawn_path#43 copies daimon's
-                        # whole fd table into each agent (agnos has no close-on-exec),
-                        # so every agent would hold every other agent's output pipe;
-                        # and exec_redirect#62 redirects one fd, so stderr could not
-                        # be captured. Both filed with agnos, 2026-09-23.
-                        println("serve: --agent-output capture is not supported on agnos yet");
-                        return 1;
-                        #endif
-                        agent_set_output_mode(AGENT_OUTPUT_CAPTURE);
-                    }
+                    elif (streq(argv(argi), "capture") == 1) { agent_set_output_mode(AGENT_OUTPUT_CAPTURE); }
                     else {
                         println("serve: --agent-output takes inherit or capture");
                         return 1;

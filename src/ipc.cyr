@@ -571,11 +571,12 @@ fn _ipc_chan_new(agent_id, fd) {
     return ch;
 }
 
-# Add (op EPOLL_CTL_ADD) or remove (EPOLL_CTL_DEL) a channel in the loop's epoll
-# set; the event's data is the channel record. `struct epoll_event` is packed on
+# Add (op EPOLL_CTL_ADD) or remove (EPOLL_CTL_DEL) `fd` in the loop's epoll set;
+# the event's data is a channel's record, or an output record with its low bit
+# set (ipc_on_ready). `struct epoll_event` is packed on
 # x86_64 (data at +4) and naturally aligned elsewhere (data at +8):
 # include/uapi/linux/eventpoll.h, EPOLL_PACKED.
-fn _ipc_epoll(op, ch) {
+fn _ipc_epoll(op, fd, data) {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0;   # polled: nothing to register
     #else
@@ -585,11 +586,11 @@ fn _ipc_epoll(op, ch) {
     store64(&ev + 8, 0);
     store32(&ev, EPOLLIN);
     #ifdef CYRIUS_ARCH_AARCH64
-    store64(&ev + 8, ch);
+    store64(&ev + 8, data);
     #else
-    store64(&ev + 4, ch);
+    store64(&ev + 4, data);
     #endif
-    sys_epoll_ctl(_ipc_epfd, op, load64(ch + 8), &ev);
+    sys_epoll_ctl(_ipc_epfd, op, fd, &ev);
     return 0;
     #endif
 }
@@ -599,7 +600,7 @@ fn _ipc_close(ch) {
         #ifdef CYRIUS_TARGET_AGNOS
         sys_chan_close(load64(ch + 8));   # the agent's end reads PEERGONE from here on
         #else
-        _ipc_epoll(_IPC_EPOLL_DEL, ch);
+        _ipc_epoll(_IPC_EPOLL_DEL, load64(ch + 8), ch);
         sys_close(load64(ch + 8));
         #endif
         store64(ch + 72, 0);
@@ -818,7 +819,7 @@ fn ipc_service_add(agent_id_str, fd) {
     _ipc_close_agent(agent_id_str);
     var ch = _ipc_chan_new(str_clone(agent_id_str), fd);
     vec_push(_ipc_chan_list(), ch);
-    _ipc_epoll(_IPC_EPOLL_ADD, ch);
+    _ipc_epoll(_IPC_EPOLL_ADD, load64(ch + 8), ch);
     return 1;
 }
 
@@ -859,7 +860,7 @@ fn ipc_use_epoll(epfd) {
     var i = 0;
     while (i < vec_len(chans)) {
         var ch = vec_get(chans, i);
-        if (load64(ch + 72) == 1) { _ipc_epoll(_IPC_EPOLL_ADD, ch); }
+        if (load64(ch + 72) == 1) { _ipc_epoll(_IPC_EPOLL_ADD, load64(ch + 8), ch); }
         i = i + 1;
     }
     return 0;
@@ -868,9 +869,7 @@ fn ipc_use_epoll(epfd) {
 # For the event loop: the descriptor behind epoll data `tok` is readable — a
 # channel record, or (low bit set) an agent's output record.
 fn ipc_on_ready(tok) {
-    #ifndef CYRIUS_TARGET_AGNOS
     if ((tok & 1) == 1) { return _ipc_output_read(tok - 1); }
-    #endif
     if (load64(tok + 72) == 1) { _ipc_service_channel(tok, IPC_FRAMES_PER_PASS); }
     return 0;
 }
@@ -891,8 +890,8 @@ fn ipc_tick(now) {
 # One pass over the channels alone, waiting up to `ms` for one to be readable,
 # with poll(2). Tests and benchmarks drive channels with it; the event loop
 # uses its epoll set instead. agnos: nothing can wait on a channel, so this
-# serves every open channel without waiting (`ms` is unused), and the event
-# loop calls it on every pass.
+# serves every open channel and output pipe without waiting (`ms` is unused), and
+# the event loop calls it on every pass.
 fn ipc_poll_once(ms) {
     #ifdef CYRIUS_TARGET_AGNOS
     var achans = _ipc_chan_list();
@@ -902,6 +901,7 @@ fn ipc_poll_once(ms) {
         if (load64(ach + 72) == 1) { _ipc_service_channel(ach, IPC_FRAMES_PER_PASS); }
         ai = ai + 1;
     }
+    _ipc_outputs_read();
     ipc_tick(daimon_now_ms());
     return vec_len(achans);
     #else
@@ -925,22 +925,16 @@ fn ipc_poll_once(ms) {
         if (load16(_ipc_pfds + i * 8 + 6) != 0) { ipc_on_ready(vec_get(chans, i)); }
         i = i + 1;
     }
-    # Captured output, read whenever there is any (a pipe with nothing waiting
-    # answers EAGAIN at once).
-    var outs = _ipc_output_list();
-    i = 0;
-    while (i < vec_len(outs)) {
-        var rec = vec_get(outs, i);
-        if (load64(rec + 32) == 1) { _ipc_output_read(rec); }
-        i = i + 1;
-    }
+    _ipc_outputs_read();
     ipc_tick(daimon_now_ms());
     return n;
     #endif
 }
 
-#ifndef CYRIUS_TARGET_AGNOS
 # --- captured output (2.3.4, `serve --agent-output capture`) ---------------------
+#
+# On agnos too since 2.6.0. A pipe there holds 4080 bytes, not 64 KiB, so an agent that
+# writes more waits for the loop's next pass, which comes at least every 10 ms.
 #
 # One record per agent whose output daimon has captured, kept after the agent's
 # pipe closes so the output can still be read:
@@ -958,14 +952,21 @@ fn _ipc_output_list() {
     return _ipc_output_vec;
 }
 
+# Read every open output pipe (one with nothing waiting answers EAGAIN at once).
+fn _ipc_outputs_read() {
+    var outs = _ipc_output_list();
+    var i = 0;
+    while (i < vec_len(outs)) {
+        var rec = vec_get(outs, i);
+        if (load64(rec + 32) == 1) { _ipc_output_read(rec); }
+        i = i + 1;
+    }
+    return 0;
+}
+
 fn _ipc_output_close(rec) {
     if (load64(rec + 32) == 1) {
-        if (_ipc_epfd != 0) {
-            var ev: i64[2];
-            store64(&ev, 0);
-            store64(&ev + 8, 0);
-            sys_epoll_ctl(_ipc_epfd, EPOLL_CTL_DEL, load64(rec + 8), &ev);
-        }
+        _ipc_epoll(_IPC_EPOLL_DEL, load64(rec + 8), rec | 1);
         sys_close(load64(rec + 8));
         store64(rec + 32, 0);
     }
@@ -983,9 +984,8 @@ fn _ipc_output_read(rec) {
         var pos = total % AGENT_OUTPUT_RING;
         var room = AGENT_OUTPUT_RING - pos;
         if (room > 4096) { room = 4096; }
-        var n = sys_read(fd, ring + pos, room);
-        while (n == 0 - _IPC_EINTR) { n = sys_read(fd, ring + pos, room); }
-        if (n == 0 - _IPC_EAGAIN) { return 0; }
+        var n = daimon_pipe_read(fd, ring + pos, room);
+        if (n == 0 - DAIMON_EAGAIN) { return 0; }
         if (n <= 0) { return _ipc_output_close(rec); }   # every writer is gone
         store64(rec + 24, total + n);
         k = k + 1;
@@ -1009,25 +1009,16 @@ fn ipc_output_add(agent_id_str, fd) {
     } else {
         _ipc_output_close(rec);
     }
+    #ifndef CYRIUS_TARGET_AGNOS
     # O_NONBLOCK, so a read never waits (the loop reads only when it is told the
     # pipe has something, and ipc_poll_once reads regardless).
     var fl = syscall(SYS_FCNTL, fd, 3, 0);   # F_GETFL
     if (fl >= 0) { syscall(SYS_FCNTL, fd, 4, fl | 2048); }   # F_SETFL | O_NONBLOCK
+    #endif
     store64(rec + 8, fd);
     store64(rec + 24, 0);
     store64(rec + 32, 1);
-    if (_ipc_epfd != 0) {
-        var ev: i64[2];
-        store64(&ev, 0);
-        store64(&ev + 8, 0);
-        store32(&ev, EPOLLIN);
-        #ifdef CYRIUS_ARCH_AARCH64
-        store64(&ev + 8, rec | 1);
-        #else
-        store64(&ev + 4, rec | 1);
-        #endif
-        sys_epoll_ctl(_ipc_epfd, EPOLL_CTL_ADD, fd, &ev);
-    }
+    _ipc_epoll(_IPC_EPOLL_ADD, fd, rec | 1);
     return 1;
 }
 
@@ -1074,13 +1065,3 @@ fn ipc_output_forget(agent_id_cstr) {
     }
     return 1;
 }
-
-#else
-
-# agnos: output is not captured yet (serve refuses --agent-output capture there).
-fn ipc_output_add(agent_id_str, fd) { return 0; }
-fn ipc_output_total(agent_id_cstr) { return 0 - 1; }
-fn ipc_output_text(agent_id_cstr) { return 0; }
-fn ipc_output_forget(agent_id_cstr) { return 0; }
-
-#endif

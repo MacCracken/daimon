@@ -2,6 +2,16 @@
 # Prints its argv and environment to the console, sends daimon one frame on its
 # channel (AGNOS_IPC_FD, a chan_op endpoint) and prints the reply, then waits
 # for SIGTERM on a signalfd and exits 0: the graceful stop daimon asks for.
+#
+# Some agent names make it do something else (2.6.0), since the type, and not the
+# test, chooses the executable:
+#   burner   spins, until its CPU limit ends it
+#   mapper   maps 2 MB at a time until the kernel refuses, and exits with the count
+#   talker   writes 10,000 bytes to stdout and a line to stderr, and exits 0
+#   fdcount  exits with the number of descriptors it was given past stdio and its channel
+#   parent   starts the service fixture, which ignores signals, and ignores them too
+#   waiter   runs an errand in the foreground (execwait#37), and exits with its code
+#   errand   exits 7 at signal 10, which leaves a process that does not ask for it alone
 include "lib/string.cyr"
 include "lib/alloc.cyr"
 include "lib/str.cyr"
@@ -15,7 +25,81 @@ fn _a_put(s) {
     return 0;
 }
 
+# The fd of its channel, or -1 (AGNOS_IPC_FD is unset).
+fn _a_chan_fd() {
+    var v = getenv("AGNOS_IPC_FD");
+    if (v == 0) { return 0 - 1; }
+    var fd = 0;
+    var i = 0;
+    while (load8(v + i) >= 48 && load8(v + i) <= 57) {
+        fd = fd * 10 + load8(v + i) - 48;
+        i = i + 1;
+    }
+    return fd;
+}
+
+fn _a_is(name) {
+    if (argc() < 5) { return 0; }
+    return streq(argv(4), name);
+}
+
 alloc_init();
+if (_a_is("burner") == 1) {
+    var spin = 0;
+    while (1 == 1) { spin = spin + 1; }
+}
+if (_a_is("mapper") == 1) {
+    var maps = 0;
+    while (maps < 100) {
+        # mmap#27 by number: cyrius lint compiles this file for the host, where
+        # sys_mmap takes Linux's six arguments. 0 is agnos's refusal.
+        if (syscall(SYS_MMAP, 2097152) <= 0) { break; }
+        maps = maps + 1;
+    }
+    sys_exit(maps);
+}
+if (_a_is("talker") == 1) {
+    var tb = alloc(10000);
+    memset(tb, 97, 10000);
+    memcpy(tb, "FIRST", 5);
+    memcpy(tb + 9995, "LAST\n", 5);
+    syscall(SYS_WRITE, 1, tb, 10000);
+    syscall(SYS_WRITE, 2, "and stderr\n", 11);
+    sys_exit(0);
+}
+if (_a_is("fdcount") == 1) {
+    var chan = _a_chan_fd();
+    var open_fds = 0;
+    var f = 3;
+    while (f < 32) {
+        if (f != chan) {
+            # A file has a position. A pipe's read end answers 0 or -2, and a read of a
+            # closed one -1 (a4 = 1: without waiting). close#6 answers 0 either way.
+            var fb: u8[8];
+            if (sys_lseek(f, 0, 1) >= 0) { open_fds = open_fds + 1; }
+            elif (syscall(SYS_READ, f, &fb, 1, 1) != 0 - 1) { open_fds = open_fds + 1; }
+        }
+        f = f + 1;
+    }
+    sys_exit(open_fds);
+}
+if (_a_is("parent") == 1) {
+    var kid = "/agents/agnos-agent-service-agent";
+    sys_spawn_path(kid, strlen(kid));
+    while (1 == 1) { sys_pause(); }
+}
+if (_a_is("waiter") == 1) {
+    var errand = "/agents/agnos-agent-user-agent --agent-id 0 --agent-name errand";
+    sys_exit(sys_execwait(errand, strlen(errand)));
+}
+if (_a_is("errand") == 1) {
+    var emask: i64[1];
+    store64(&emask, 1 << 10);
+    var efd = sys_signalfd(0 - 1, &emask, 0);
+    var egot: u8[8];
+    while (sys_read(efd, &egot, 4) != 4) { sys_pause(); }
+    sys_exit(7);
+}
 _a_put("AGENT user argv:");
 var i = 0;
 while (i < argc()) {
@@ -39,15 +123,8 @@ while (load64(envv + j * 8) != 0) {
 }
 # One frame, the Linux wire format: a 4-byte big-endian length, then the JSON
 # body. At about 90 bytes it spans two 64-byte records, which daimon joins.
-var cfd = 0 - 1;
-var fdv = getenv("AGNOS_IPC_FD");
-if (fdv != 0) {
-    cfd = 0;
-    var ci = 0;
-    while (load8(fdv + ci) >= 48 && load8(fdv + ci) <= 57) {
-        cfd = cfd * 10 + load8(fdv + ci) - 48;
-        ci = ci + 1;
-    }
+var cfd = _a_chan_fd();
+if (cfd >= 0) {
     var body = "{\"target\":\"*\",\"type\":\"event\",\"payload\":{\"greeting\":\"hello from an agnos agent\",\"n\":1}}";
     var blen = strlen(body);
     var frame = alloc(blen + 4);
@@ -85,5 +162,5 @@ while (1 == 1) {
             sys_exit(0);
         }
     }
-    sys_pause();   # not sleep_ms#41, which holds the CPU for the whole sleep
+    sys_pause();   # not sleep_ms#41, which held the CPU through agnos 1.57.6
 }

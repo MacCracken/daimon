@@ -116,6 +116,38 @@ assert(rc_peer < 0,
 assert_eq(rc_peer, 0 - 107, "getpeername failed with -ENOTCONN specifically");
 sys_close(ufd);
 
+# --- who is asking, for the rate limit ----------------------------------
+# On a real connection over loopback, and from the stack: serve asks for every
+# request it answers, and the heap is never given back.
+var tsa: i64[2];
+store64(&tsa, 0);
+store64(&tsa + 8, 0);
+store16(&tsa, 2);                        # AF_INET, port 0: any free one
+store32(&tsa + 4, 0x0100007F);           # 127.0.0.1, in network order
+var tsl: i64[1];
+store64(&tsl, 16);
+var tlfd = sys_socket(2, SOCK_STREAM, 0);
+assert_eq(sys_bind(tlfd, &tsa, 16), 0, "a TCP listener is bound to loopback");
+assert_eq(sys_listen(tlfd, 4), 0, "... and listens");
+assert_eq(sys_getsockname(tlfd, &tsa, &tsl), 0, "... on a port the kernel names");
+var tcfd = sys_socket(2, SOCK_STREAM, 0);
+assert_eq(sys_connect(tcfd, &tsa, 16), 0, "a client connects to it");
+var tafd = sys_accept4(tlfd, 0, 0, 0);
+assert(tafd >= 0, "... and is accepted");
+var peer_used = alloc_used();
+var peer_bad = 0;
+var peer_i = 0;
+while (peer_i < 100) {
+    if (daimon_peer_ip(tafd) != 0x0100007F) { peer_bad = peer_bad + 1; }
+    peer_i = peer_i + 1;
+}
+assert_eq(peer_bad, 0, "daimon_peer_ip answers 127.0.0.1, each of 100 times");
+assert_eq(alloc_used() - peer_used, 0, "... and keeps nothing of the heap");
+sys_close(tafd);
+sys_close(tcfd);
+assert_eq(daimon_peer_ip(tlfd), 0, "a socket with nobody at the other end has no address");
+sys_close(tlfd);
+
 # --- AF_UNIX round trip through the wrappers src/ipc.cyr now uses -------
 # src/ipc.cyr converted 20 raw syscalls to wrappers at 2.1.6 and has no other
 # coverage: it needs daimon_audit (and so the whole libro bundle) to include
@@ -233,6 +265,13 @@ assert(nel < 1000, "... by about that much");
 var ndiff = clock_now_ms() - daimon_now_ms();
 assert(ndiff >= 0 - 1 && ndiff <= 1, "daimon_now_ms is clock_now_ms off agnos");
 assert_eq(daimon_clock_source(), 0, "... and chose no agnos clock");
+
+# --- what agnos's kill answers for a tree --------------------------------
+# From its ABI: 0, -1 (refused), or -2, a stop that passed over a process while the
+# root and the others were stopped.
+assert_eq(_daimon_tree_result(0), 0, "agnos: a signal every process of the tree has");
+assert_eq(_daimon_tree_result(0 - 1), 0 - 1, "agnos: a refused one is a failure");
+assert_eq(_daimon_tree_result(0 - 2), 1, "agnos: a stop that passed over a process is not");
 
 # --- no daimon-owned name may be spelled SYS_* --------------------------
 # The defect class is a daimon global SHADOWING an arch-aware stdlib one.

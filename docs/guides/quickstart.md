@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- [Cyrius](https://github.com/MacCracken/cyrius) 6.7.18, the pin in `cyrius.cyml`
+- [Cyrius](https://github.com/MacCracken/cyrius) 6.7.24, the pin in `cyrius.cyml`
 - Linux, x86_64 or aarch64, to build and run it here. For AGNOS, build with `--agnos`; see
   [Run Tests](#run-tests) for the guest test
 
@@ -119,12 +119,12 @@ cyrius bench tests/daimon.bcyr
 
 ```
 src/                  Source: 34 modules, entry src/main.cyr
-tests/*.tcyr          22 test suites, 2172 checks, each including the real src/ module it tests
-tests/smoke.sh        HTTP smoke checks against the built binary (300); runs tests/containment.sh
+tests/*.tcyr          22 test suites, 2278 checks, each including the real src/ module it tests
+tests/smoke.sh        HTTP smoke checks against the built binary (310); runs tests/containment.sh
 tests/agnos/          The AGNOS guest test: sh tests/agnos/run.sh --release boots agnos under QEMU
 tests/aarch64/        The aarch64 VM test: every suite and a smoke of the binary under a real kernel
-tests/daimon.bcyr     Benchmarks (37; tests/rag_ingest.bcyr has 2 more)
+tests/daimon.bcyr     Benchmarks (39; tests/rag_ingest.bcyr has 2 more)
 fuzz/                 Property-based fuzz harnesses (10), sharing fuzz/rng.cyr
-build/daimon          The binary: 2,636,472 bytes, static; unreachable code removed (2.5.1)
+build/daimon          The binary: 1,190,792 bytes, static; unreachable code removed (2.5.1)
 docs/                 Architecture, guides, ADRs, audit reports, roadmap
 ```

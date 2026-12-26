@@ -84,16 +84,19 @@ assert_eq(cb_ok("http://127.0.0.1/mcp"), 1, "a listed address");
 assert_eq(cb_ok("http://127.0.0.1:9000/mcp"), 1, "with a port");
 assert_eq(cb_ok("https://mcp.internal"), 1, "a listed name, no path");
 assert_eq(cb_ok("http://mcp.internal:80/x?q=1"), 1, "a port, a path and a query");
-assert_eq(cb_ok("http://user:pw@127.0.0.1/"), 0, "⛔ userinfo: sandhi has none, so this is host `user`, and no port");
+assert_eq(cb_ok("http://user:pw@127.0.0.1/"), 0, "⛔ userinfo, which sandhi refuses");
 assert_eq(cb_ok("http://[::1]:8080/mcp"), 1, "IPv6, in its brackets");
 assert_eq(cb_ok("http://evil.test/"), 0, "⛔ a host not listed");
 assert_eq(cb_ok("http://127.0.0.1@evil.test/"), 0, "⛔ a listed name before an @");
 assert_eq(cb_ok("http://127.0.0.1:x@evil.test:80/"), 0, "⛔ nor with a colon in it");
-assert_eq(cb_ok("http://evil.test:80@127.0.0.1/"), 0, "⛔ a listed name after an @: sandhi would connect to evil.test");
-assert_eq(cb_ok("http://evil.test@127.0.0.1/"), 0, "⛔ nor with no port: this is one host to sandhi");
-assert_eq(cb_ok("http://evil.test#@127.0.0.1/"), 0, "⛔ nor behind a fragment sandhi does not stop at");
-assert_eq(cb_ok("http://127.0.0.1#@evil.test/"), 0, "⛔ in either order");
+assert_eq(cb_ok("http://evil.test:80@127.0.0.1/"), 0, "⛔ a listed name after an @: sandhi 1.13 went to evil.test");
+assert_eq(cb_ok("http://evil.test@127.0.0.1/"), 0, "⛔ nor with no port: @ is no part of a host");
+assert_eq(cb_ok("http://evil.test#@127.0.0.1/"), 0, "⛔ nor before a fragment that names a listed one");
 assert_eq(cb_ok("http://127.0.0.1?x@evil.test/"), 1, "what sandhi stops at is the end of the host: this is 127.0.0.1");
+assert_eq(cb_ok("http://127.0.0.1#@evil.test/"), 1, "and so is this, since sandhi 1.14 stops at a fragment too");
+var frag = sandhi_url_parse_a(default_alloc(), "http://127.0.0.1#@evil.test/");
+assert(frag != 0, "(sandhi reads it)");
+if (frag != 0) { assert_streq(sandhi_url_host(frag), "127.0.0.1", "⛔ as the host it would connect to"); }
 assert_eq(cb_ok("http://127.0.0.1.evil.test/"), 0, "⛔ a listed name as a prefix");
 assert_eq(cb_ok("http://evil.test/127.0.0.1"), 0, "⛔ a listed name in the path");
 assert_eq(cb_ok("http://evil.test?x=127.0.0.1"), 0, "⛔ or in the query");
@@ -170,7 +173,7 @@ mcp_deregister(reg, "remote-scan");
 assert(mcp_find_tool(reg, "remote-scan") == 0, "deregister removes an external tool");
 
 # Re-registering an external name replaces it (an update, not a second entry).
-# Who may replace whose registration is the identity question (roadmap 2.6.x).
+# Who may replace whose registration is the identity question (roadmap 2.7.x).
 var n_before = mcp_tool_count(reg);
 mcp_register_external(reg, mcp_tool_new(str_from("buftool"), str_from("d2"), str_from("{}")),
   str_from("http://up.test/y"));

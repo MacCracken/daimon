@@ -4,14 +4,17 @@
 # object's keys read as top-level fields) onto http_body_json + http_json_str,
 # and made json_escape_str escape every control byte instead of dropping it.
 # This harness checks both directions on generated input:
-#   1. encode -> read: any byte string without NUL, escaped by json_escape_str
-#      and sent as a field, reads back byte for byte;
+#   1. encode -> read: any UTF-8 without NUL, escaped by json_escape_str and sent as
+#      a field, reads back byte for byte, and bytes that are not UTF-8 refuse the
+#      body (since bayan 1.11.2; daimon 2.6.0);
 #   2. reference encode -> read: random code points, each written in a random
 #      legal JSON form (literal UTF-8, a short escape, \uXXXX in either hex
 #      case, a surrogate pair), read back as their UTF-8;
 #   3. U+0000 anywhere in a top-level string refuses the body;
 #   4. a duplicate top-level key refuses the body, distinct keys do not;
-#   5. a nested key never shadows, or stands in for, a top-level one.
+#   5. a nested key never shadows, or stands in for, a top-level one;
+#   6. json_percent_raw makes any such refused body readable, spelling the bytes that
+#      are not UTF-8 and no others, and answers 0 for one that needs nothing.
 include "lib/alloc.cyr"
 include "lib/string.cyr"
 include "lib/fmt.cyr"
@@ -50,6 +53,49 @@ fn _random_bytes(len) {
         j = j + 1;
     }
     return str_new(buf, len);
+}
+
+# A string of `n` characters, half of them the bytes JSON strings get wrong.
+fn _random_text(n) {
+    var sb = str_builder_new();
+    var j = 0;
+    while (j < n) {
+        var b = _pick_byte();
+        if ((b < 128) && (fz_below(2) == 0)) { _add_byte(sb, b); }
+        else { _add_utf8(sb, _pick_cp()); }
+        j = j + 1;
+    }
+    return str_builder_build(sb);
+}
+
+# Whether `s` is UTF-8, by reading each character and writing it again: only the one
+# shortest form of a code point that may be written survives that. daimon's own check
+# is a table of ranges, and this shares nothing with it.
+fn _fz_utf8(s) {
+    var p = str_data(s);
+    var n = str_len(s);
+    var i = 0;
+    while (i < n) {
+        var b = load8(p + i);
+        var more = 0;
+        var cp = b;
+        if (b >= 240) { more = 3; cp = b & 15; }
+        elif (b >= 224) { more = 2; cp = b & 15; }
+        elif (b >= 192) { more = 1; cp = b & 31; }
+        elif (b >= 128) { return 0; }
+        if (i + more >= n) { return 0; }
+        var k = 1;
+        while (k <= more) {
+            cp = (cp << 6) | (load8(p + i + k) & 63);
+            k = k + 1;
+        }
+        if ((cp > 1114111) || ((cp >= 55296) && (cp <= 57343))) { return 0; }
+        var again = str_builder_new();
+        _add_utf8(again, cp);
+        if (str_eq(str_builder_build(again), str_new(p + i, more + 1)) != 1) { return 0; }
+        i = i + more + 1;
+    }
+    return 1;
 }
 
 # {"<key>":"<escaped>"}
@@ -159,17 +205,27 @@ fn _add_json_cp(sb, cp) {
 var total = 0;
 
 # --- 1. encode -> read ---------------------------------------------------------
-var N1 = 5000;
+var N1 = 10000;
 var i = 0;
+var raw_n = 0;
 while (i < N1) {
-    var s = _random_bytes(fz_below(40));
+    var s = 0;
+    if ((i & 1) == 0) { s = _random_text(fz_below(40)); }
+    else { s = _random_bytes(fz_below(40)); }
     var root = http_body_json(_body_with("name", json_escape_str(s)));
-    if (root == 0) { sys_exit(1); }
-    var got = http_json_str(root, "name");
-    if (got == 0) { sys_exit(2); }
-    if (str_eq(got, s) != 1) { sys_exit(3); }
+    if (_fz_utf8(s) == 1) {
+        if (root == 0) { sys_exit(1); }
+        var got = http_json_str(root, "name");
+        if (got == 0) { sys_exit(2); }
+        if (str_eq(got, s) != 1) { sys_exit(3); }
+    } else {
+        if ((i & 1) == 0) { sys_exit(4); }       # _random_text writes nothing else
+        if (root != 0) { sys_exit(5); }
+        raw_n = raw_n + 1;
+    }
     i = i + 1;
 }
+if ((raw_n < 1000) || (raw_n > 4500)) { sys_exit(6); }   # both kinds were tried
 total = total + N1;
 
 # --- 2. reference encode -> read -----------------------------------------------
@@ -199,8 +255,8 @@ total = total + N2;
 var N3 = 2000;
 i = 0;
 while (i < N3) {
-    var pre = _random_bytes(fz_below(10));
-    var post = _random_bytes(fz_below(10));
+    var pre = _random_text(fz_below(10));     # UTF-8, so the NUL is what refuses it
+    var post = _random_text(fz_below(10));
     var esc = str_builder_new();
     str_builder_add(esc, json_escape_str(pre));
     str_builder_add_cstr(esc, "\\u0000");
@@ -279,5 +335,53 @@ while (i < N5) {
     i = i + 1;
 }
 total = total + N5;
+
+# --- 6. a line an older daimon wrote --------------------------------------------
+fn _hex_value(c) {
+    if (c >= 97) { return c - 87; }
+    return c - 48;
+}
+# `s` with each `%xx` turned into its byte.
+fn _percent_undone(s) {
+    var p = str_data(s);
+    var n = str_len(s);
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) == 37) {
+            if (i + 2 >= n) { return 0; }
+            _add_byte(sb, _hex_value(load8(p + i + 1)) * 16 + _hex_value(load8(p + i + 2)));
+            i = i + 3;
+        } else {
+            _add_byte(sb, load8(p + i));
+            i = i + 1;
+        }
+    }
+    return str_builder_build(sb);
+}
+var N6 = 5000;
+i = 0;
+while (i < N6) {
+    var s6 = _random_bytes(fz_below(40));
+    var c6 = 0;
+    while (c6 < str_len(s6)) {
+        if (load8(str_data(s6) + c6) == 37) { store8(str_data(s6) + c6, 112); }   # `%` marks a spelled byte
+        c6 = c6 + 1;
+    }
+    var line = _body_with("q", json_escape_str(s6));
+    var fixed = json_percent_raw(str_data(line), str_len(line));
+    if (_fz_utf8(s6) == 1) {
+        if (fixed != 0) { sys_exit(50); }
+    } else {
+        if (fixed == 0) { sys_exit(51); }
+        var r6 = http_body_json(fixed);
+        if (r6 == 0) { sys_exit(52); }
+        var q6 = http_json_str(r6, "q");
+        if (q6 == 0) { sys_exit(53); }
+        if (str_eq(_percent_undone(q6), s6) != 1) { sys_exit(54); }
+    }
+    i = i + 1;
+}
+total = total + N6;
 
 fz_done("json_strings", total);

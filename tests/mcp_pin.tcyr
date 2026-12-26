@@ -354,6 +354,60 @@ str_builder_add_cstr(mixed, "not json\n");
 write_store(with_magic(str_data(str_builder_build(mixed))));
 rejected("a good row beside a bad one");
 
+# Through 2.5.6 a tool could be registered under a name that is not UTF-8, and nothing
+# can be since: the parser refuses the body. One such row must not cost the others.
+test_group("a row for a name that is not UTF-8");
+fn latin_name() {
+    var b = alloc(8);
+    memcpy(b, "caf.", 5);
+    store8(b + 3, 0xE9);
+    return b;
+}
+var latin = str_builder_new();
+str_builder_add_cstr(latin, row_for(latin_name(), "1"));
+str_builder_add_cstr(latin, goodrow);
+write_store(with_magic(str_data(str_builder_build(latin))));
+_audit_last = 0;
+var lreg = restart("verify");
+assert_streq(mcp_pin_state_name(mcp_pin_state()), "loaded", "⛔ the store loads");
+assert(mcp_pin_find("scan") != 0, "⛔ with the pin after it");
+assert_eq(mcp_pin_find(latin_name()), 0, "that row is left out");
+assert_eq(mcp_pin_find("caf%E9"), 0, "and is no other tool's");
+assert_eq(mcp_pin_count(), 2, "the store's one and the builtin");
+assert_streq(_audit_last, "mcp.pin.store.left_out", "... which is audited");
+assert_eq(reg_ext(lreg, "scan", "another"), MCP_PIN_V_CHANGED, "⛔ the pin it kept still shows a swap");
+reg_ext(lreg, "later", "d");
+_audit_last = 0;
+restart("verify");
+assert_streq(mcp_pin_state_name(mcp_pin_state()), "loaded", "what it wrote back loads");
+assert_eq(_audit_last, 0, "with nothing left out: the row is gone from the file");
+assert((mcp_pin_find("scan") != 0) && (mcp_pin_find("later") != 0), "and the others are in it");
+# The longest name there can be: 3 characters a byte must not make it one too long.
+var wide = alloc(MCP_PIN_NAME_MAX + 2);
+memset(wide, 0xE9, MCP_PIN_NAME_MAX + 1);
+store8(wide + MCP_PIN_NAME_MAX, 0);
+var widest = str_builder_new();
+str_builder_add_cstr(widest, row_for(wide, "1"));
+str_builder_add_cstr(widest, goodrow);
+write_store(with_magic(str_data(str_builder_build(widest))));
+restart("verify");
+assert(mcp_pin_find("scan") != 0, "a name of the greatest length, not a byte of it UTF-8");
+# It is checked as any row is: what no daimon wrote refuses the file.
+var latin_bad = str_builder_new();
+str_builder_add_cstr(latin_bad, row_for(latin_name(), "-1"));
+str_builder_add_cstr(latin_bad, goodrow);
+write_store(with_magic(str_data(str_builder_build(latin_bad))));
+rejected("⛔ such a row with a negative time");
+store8(wide + MCP_PIN_NAME_MAX, 0xE9);
+store8(wide + MCP_PIN_NAME_MAX + 1, 0);
+write_store(with_magic(row_for(wide, "1")));
+rejected("⛔ or with a name past the bound");
+write_store(with_magic(latin_name()));
+rejected("⛔ or that is no JSON");
+fresh_dir();
+write_store(with_magic(goodrow));
+restart("verify");
+
 sys_unlink(FILE);
 var lt = sys_symlink("/etc/passwd", FILE);
 assert_eq(lt, 0, "(the fixture symlink is made)");
@@ -551,6 +605,26 @@ write_store(with_magic(accept_row("thoth", "scan", Z64)));
 restart("verify");
 assert_streq(mcp_pin_state_name(mcp_pin_state()), "loaded", "a well-formed one loads");
 assert(mcp_accept_find("thoth", "scan") != 0, "and is taken");
+var latin_acc = str_builder_new();
+str_builder_add_cstr(latin_acc, accept_row("thoth", latin_name(), Z64));
+str_builder_add_cstr(latin_acc, accept_row("thoth", "scan", Z64));
+write_store(with_magic(str_data(str_builder_build(latin_acc))));
+_audit_last = 0;
+restart("verify");
+assert_streq(mcp_pin_state_name(mcp_pin_state()), "loaded", "⛔ one for a tool whose name is not UTF-8 costs no other");
+assert(mcp_accept_find("thoth", "scan") != 0, "the one after it is taken");
+assert_eq(mcp_accept_find("thoth", latin_name()), 0, "and it is left out");
+assert_eq(mcp_accept_find("thoth", "caf%e9"), 0, "and is no acceptance of another tool");
+assert_streq(_audit_last, "mcp.pin.store.left_out", "which is audited too");
+store8(wide + MCP_PIN_NAME_MAX, 0);
+write_store(with_magic(accept_row("thoth", wide, Z64)));
+restart("verify");
+assert_streq(mcp_pin_state_name(mcp_pin_state()), "loaded", "one with the longest name there can be");
+store8(wide + MCP_PIN_NAME_MAX, 0xE9);
+write_store(with_magic(accept_row("thoth", wide, Z64)));
+rejected("⛔ and not a longer one");
+write_store(with_magic(accept_row("thoth", latin_name(), "zz")));
+rejected("⛔ but not one with a digest that is no digest");
 write_store(with_magic(accept_row("Bad Name", "scan", Z64)));
 rejected("a consumer name that could not be issued");
 write_store(with_magic(accept_row("thoth", "scan", "zz")));

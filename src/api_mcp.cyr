@@ -137,7 +137,7 @@ fn _mcp_consumer_accept(fd, name_c, buf, len) {
 # with no caller authentication, accepting from the API would let the same caller
 # who swapped a definition approve it. `serve --mcp-pin-accept` reopens it for an
 # operator on a trusted single-tenant host. Per-consumer acceptance through t-ron
-# needs caller identity (roadmap 2.6.x).
+# needs caller identity (roadmap 2.7.x).
 fn api_mcp_pin_accept(fd, name_c, buf, len) {
     if (_mcp_bearer(buf, len) != 0) { return _mcp_consumer_accept(fd, name_c, buf, len); }
     if (_mcp_pin_accept_enabled == 0) {
@@ -269,21 +269,43 @@ fn _mcp_builtin_answer(fd, bw) {
     return 0;
 }
 
-# api_mcp_call's external half: forward to the registered endpoint and
-# translate its answer. fw = {url, body}.
-# The server's message from a JSON-RPC error, decoded, or 0. sandhi's accessor answers the
-# value as it stands in the JSON, escapes and all, and escaping that again doubled every
-# backslash a client read back.
+# The server's message from a JSON-RPC error, as the inside of a JSON string, or 0. The
+# typed parser reads it. Since bayan 1.11.2 (2.6.0) that refuses a raw tab or newline and
+# a byte that is not UTF-8, which is right for a request, and no reason to keep from a
+# caller why another server refused it: then sandhi's reader, which the error's code
+# comes from too, reads the message, and such a byte is shown as U+FFFD. sandhi's alone
+# would lose a message with an escaped U+0000, which a C string cannot carry.
 fn _mcp_rpc_error_message(resp) {
     var body = sandhi_rpc_body(resp);
     if (body == 0) { return 0; }
     var root = http_body_json(str_from(body));
-    if (root == 0) { return 0; }
-    var err = bayan_json_v_obj_get_by_cstr(root, "error");
-    if (err == 0) { return 0; }
-    return http_json_str(err, "message");
+    if (root != 0) {
+        var err = bayan_json_v_obj_get_by_cstr(root, "error");
+        if (err == 0) { return 0; }
+        var m = http_json_str(err, "message");
+        if (m == 0) { return 0; }
+        return json_escape_str(m);
+    }
+    var mc = sandhi_rpc_mcp_error_message(resp);
+    if (mc == 0) { return 0; }
+    return json_escape_text(mc, strlen(mc));
 }
 
+# 502 for a call that failed below JSON-RPC (connect, TLS, a timeout, a status that is not
+# 2xx, an error whose code is 0), with sandhi's words for it, which can be the server's.
+fn _mcp_upstream_failed(fd, resp) {
+    var em = sandhi_rpc_err_message(resp);
+    var sbe = str_builder_new();
+    str_builder_add_cstr(sbe, "{\"error\":\"upstream MCP call failed\",\"code\":502,\"upstream\":\"");
+    if (em != 0) { str_builder_add(sbe, json_escape_text(em, strlen(em))); }
+    str_builder_add_cstr(sbe, "\"}");
+    var bbody = str_builder_build(sbe);
+    http_send_response(fd, 502, str_data(bbody), str_len(bbody));
+    return 0;
+}
+
+# api_mcp_call's external half: forward to the registered endpoint and
+# translate its answer. fw = {url, body}.
 fn _mcp_call_forward(fd, fw) {
     var url = load64(fw);
     var body = load64(fw + 8);
@@ -304,7 +326,7 @@ fn _mcp_call_forward(fd, fw) {
         var sbm = str_builder_new();
         str_builder_add_cstr(sbm, "{\"content\":[{\"type\":\"text\",\"text\":\"");
         if (em2 != 0) {
-            str_builder_add(sbm, json_escape_str(em2));
+            str_builder_add(sbm, em2);
         } else {
             str_builder_add_cstr(sbm, "upstream MCP error");
         }
@@ -314,18 +336,7 @@ fn _mcp_call_forward(fd, fw) {
         http_ok(fd, str_builder_build(sbm));
         return 0;
     }
-    if (sandhi_rpc_ok(resp) == 0) {
-        # Transport-level failure — connect / TLS / timeout / non-2xx.
-        # Map to 502 with the upstream error message.
-        var em = sandhi_rpc_err_message(resp);
-        var sbe = str_builder_new();
-        str_builder_add_cstr(sbe, "{\"error\":\"upstream MCP call failed\",\"code\":502,\"upstream\":\"");
-        if (em != 0) { str_builder_add(sbe, json_escape_str(str_from(em))); }
-        str_builder_add_cstr(sbe, "\"}");
-        var bbody = str_builder_build(sbe);
-        http_send_response(fd, 502, str_data(bbody), str_len(bbody));
-        return 0;
-    }
+    if (sandhi_rpc_ok(resp) == 0) { return _mcp_upstream_failed(fd, resp); }
     # Success — pass the `result` value through as the response body.
     var rr = sandhi_rpc_mcp_result_raw(resp);
     if (rr == 0) {
@@ -387,7 +398,7 @@ fn _mcp_forward_one_answer(fd, w) {
         var em2 = _mcp_rpc_error_message(resp);
         var sbm = str_builder_new();
         str_builder_add_cstr(sbm, "{\"error\":\"");
-        if (em2 != 0) { str_builder_add(sbm, json_escape_str(em2)); }
+        if (em2 != 0) { str_builder_add(sbm, em2); }
         else { str_builder_add_cstr(sbm, "upstream MCP error"); }
         str_builder_add_cstr(sbm, "\",\"code\":");
         str_builder_add_int(sbm, ec);
@@ -396,16 +407,7 @@ fn _mcp_forward_one_answer(fd, w) {
         http_send_response(fd, 502, str_data(bm), str_len(bm));
         return 0;
     }
-    if (sandhi_rpc_ok(resp) == 0) {
-        var em = sandhi_rpc_err_message(resp);
-        var sbe = str_builder_new();
-        str_builder_add_cstr(sbe, "{\"error\":\"upstream MCP call failed\",\"code\":502,\"upstream\":\"");
-        if (em != 0) { str_builder_add(sbe, json_escape_str(str_from(em))); }
-        str_builder_add_cstr(sbe, "\"}");
-        var bb = str_builder_build(sbe);
-        http_send_response(fd, 502, str_data(bb), str_len(bb));
-        return 0;
-    }
+    if (sandhi_rpc_ok(resp) == 0) { return _mcp_upstream_failed(fd, resp); }
     var rr = sandhi_rpc_mcp_result_raw(resp);
     if (rr == 0) { http_ok(fd, str_from("{}")); return 0; }
     http_send_response(fd, 200, rr, str_len(str_from(rr)));

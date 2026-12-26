@@ -45,6 +45,41 @@ those numbers are not comparable.
 
 `tests/rag_ingest.bcyr` (real since 2.1.6): `rag_ingest_real_5k` 133.1µs, `rag_chunk_only_5k` 508ns.
 
+### 2.6.0 — the vector comparison, on cyrius 6.7.24
+
+2.5.6 on cyrius 6.7.18 against 2.6.0 on cyrius 6.7.24, `tests/daimon.bcyr` and `tests/rag_ingest.bcyr`: 7 runs of each,
+alternating, on one core of a Ryzen 7 5800H. **The machine was busy** (a load average of about 30), so read the ratios and not the
+times: 2.5.6's own numbers below, taken on a quiet machine, are about half of what it shows here. The lowest average of
+the seven:
+
+| Benchmark | 2.5.6 | 2.6.0 | |
+|---|---:|---:|---:|
+| files_vector_stage_41k_100d | 19.16 ms | 1.69 ms | −91% |
+| files_vector_of_a_file_100d | 1.67 ms | 825 µs | −50% |
+| files_search_common_41k | 31.1 ms | 16.9 ms | −46% |
+| files_tokenize_64k | 1.66 ms | 831 µs | −50% |
+| files_count_ext_41k | 8.40 ms | 5.25 ms | −38% |
+| vector_search_1k_64d | 956 µs | 560 µs | −41% |
+| http_body_read3 | 4.49 µs | 2.74 µs | −39% |
+| mcp_manifest_100_tools | 348 µs | 189 µs | −46% |
+| mcp_definition_sha256 | 2.13 µs | 858 ns | −60% |
+| bus_broadcast_take_100 | 28.4 µs | 14.7 µs | −48% |
+| hashmap_1000_insert_lookup | 1.22 ms | 558 µs | −54% |
+| ipc_frame_roundtrip | 18.7 µs | 16.2 µs | −13% |
+| scheduler_100_tasks | 474 µs | 350 µs | −26% |
+
+Only the first row is daimon's own work. The others are code that did not change, or hardly, under another compiler and
+other libraries. Of all 40 rows measured, none is slower by over 10%: `agent_spawn_reap` is 3% up by its average and
+24% down by its minimum, `agent_reap_live` level by its average and 8% up by its minimum (749 → 810 ns).
+`agent_spawn_reap_contained` was left out in all of the runs, as daimon could make no cgroup there.
+
+**How much is the instruction and how much the compiler.** The same source on 6.7.24 with the comparison forced to its byte
+loop, three alternating runs: 12.5 ms against 1.67 ms. So an x86 processor without SSE4.1 gets 12.5 where it got 19.2.
+
+`http_body_read3` was 47% slower from 2.5.1 (1.30 → 1.91 µs), when bayan's parser began to check its bounds. It is 39% down
+now, and a third would have made up for that. How much of it is bayan's faster path for strings (1.11.2) and how much the compiler
+was not measured.
+
 ### 2.5.6 — ranking by meaning, and an answer deadline
 
 2.5.5 against 2.5.6, both on cyrius 6.7.18, `tests/daimon.bcyr`: 10 interleaved runs of each with the order alternating,
@@ -65,7 +100,7 @@ Two new rows, medians of the same runs, with a table of 100 dimensions:
 | files_vector_of_a_file_100d | 658µs | one file's words tokenized and its vector built, at the cap of 256 words |
 
 It is linear in files times dimensions, so by that arithmetic (not measured) 262,144 files at 100 dimensions would be about 55 ms a
-question on the loop, and 300 dimensions three times that. Roadmap 2.8.x.
+question on the loop, and 300 dimensions three times that. (2.6.0, above, takes a tenth of it.)
 
 **With a real table.** A scratch copy with only the rate limit lifted, tmpfs, x86_64, at a load average of about 1.2.
 `serve --index-root --index-content`, over 41,200 files of 200 words each drawn from GloVe's own vocabulary, 72,472 words at 100
@@ -688,7 +723,7 @@ Scheduler scheduling (1.5x), supervisor registration (2.5x), MCP registration (1
 | ipc | Complete | Complete (2.3.4) | Agents send on a channel (a socketpair, their fd 3), read by daimon's event loop; HTTP clients send and take messages; messages are freed, names first-wins (2.3.4). The socket-file endpoint was removed at 2.3.3 |
 | api | Complete | Complete | 44 method + path routes (the Rust original had no agent or task control; 2.3.0 added 5, 2.3.1 added 3, 2.3.4 added 3) |
 | logging | Complete | Complete | sakshi integration |
-| firewall | Complete | Integrated (2.1.8) | nein's MCP tools; all but `nein_validate` gated shut until caller authentication (2.5.2; roadmap 2.6.x) |
+| firewall | Complete | Integrated (2.1.8) | nein's MCP tools; all but `nein_validate` gated shut until caller authentication (2.5.2; roadmap 2.7.x) |
 | http-forward | Complete | Complete | External MCP forwarding via sandhi_rpc_mcp_call (1.2.1) |
 
 ### Test Coverage

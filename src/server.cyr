@@ -18,9 +18,7 @@ fn rate_limiter_init() {
 
 # Get peer IPv4 address as integer from a connected socket fd
 fn get_peer_ip(cfd) {
-    # Delegates to src/syscalls.cyr — agnos has no getpeername (sock_accept
-    # returns a raw conn_id and keeps the address in the kernel), so the shim
-    # answers 0 there, meaning UNIDENTIFIED rather than 0.0.0.0.
+    # 0 means UNIDENTIFIED, not 0.0.0.0 (src/syscalls.cyr).
     return daimon_peer_ip(cfd);
 }
 
@@ -61,16 +59,16 @@ fn ip_to_cstr(ip) {
 # IP, allow` — an unconditional fail-OPEN. On aarch64 that was live for the life
 # of the project, because `getpeername` ran as `fchmod` and every caller came
 # back as ip 0 (fixed in 2.1.6). On agnos it would have been live again by a
-# different route: the kernel exposes no getpeername at all. The same hole twice,
+# different route: until 2.6.0 daimon had no peer address there. The same hole twice,
 # from two different causes, is the argument for closing the path rather than the
 # cause.
 #
 # Unidentified peers now share ONE bucket and are still limited. The cap is
 # derived, not invented: RATE_LIMIT_MAX x the concurrent-connection ceiling — i.e.
 # it permits exactly what every simultaneous peer running at its own individual
-# limit would produce, so a legitimate agnos server (kernel-capped at 8 inbound
-# TCP conns) is never throttled below its per-IP entitlement, while a flood from
-# one unidentifiable source still hits a ceiling instead of none.
+# limit would produce (agnos caps the machine at 8 TCP connections), while a flood
+# from one unidentifiable source still hits a ceiling instead of none. A peer whose
+# connection has already gone when it is asked for lands here, on every target.
 var RATE_LIMIT_SHARED_KEY = "?unidentified-peer";
 var RATE_LIMIT_MAX_SHARED = 960;   # RATE_LIMIT_MAX(120) x 8 inbound conns
 
@@ -491,7 +489,7 @@ fn _srv_slot_for_new(now) {
 # fails rather than holding the loop.
 fn _srv_send_timeout(fd) {
     #ifdef CYRIUS_TARGET_AGNOS
-    return 0;   # no SO_SNDTIMEO: sock_send#48 gives up after ~8 s without an ACK
+    return 0;   # no socket options: daimon_write_all bounds each write itself
     #else
     var tv: i64[2];
     store64(&tv, SERVE_IDLE_MS / 1000);
@@ -820,9 +818,8 @@ fn _srv_listen_refused(port) {
 #ifdef CYRIUS_TARGET_AGNOS
 # agnos (2.4.0): polled. Each pass accepts what is pending, reads every
 # connection still arriving and runs the tick's upkeep, then yields with
-# pause#14: to the agents above all. (Not sleep_ms#41, which holds the CPU for
-# the whole sleep; filed with agnos, 2026-09-23.) A pass therefore waits at most
-# one scheduler tick, 10 ms, when nothing else is ready.
+# pause#14: to the agents above all. A pass therefore waits at most one scheduler
+# tick, 10 ms, when nothing else is ready.
 fn server_loop(addr, port) {
     _srv_lfd = _srv_listen(addr, port);
     if (_srv_lfd < 0) { return _srv_listen_refused(port); }
@@ -845,7 +842,7 @@ fn server_loop(addr, port) {
         }
         var tick = SERVE_TICK_MS;
         if (_srv_deferred > 0) { tick = SERVE_TICK_BUSY_MS; }
-        ipc_poll_once(0);   # agnos: every open channel, every pass (nothing can wait on one)
+        ipc_poll_once(0);   # every open channel and output pipe, every pass (nothing can wait on a channel)
         if (now - last_upkeep >= tick) {
             agents_tick(now);
             _srv_tick(now);
@@ -967,14 +964,11 @@ fn server_defer(fp, arg) {
 #
 # agnos (2.4.1): the same design, over fork#96 and a pipe#25. (2.4.0 ran this
 # work in place on the loop, having put it down to agnos lacking a fork; it has
-# had one since 1.56.54.) Three things differ there:
-# - an agnos pipe is a 4080-byte ring whose write returns short when full, so
-#   the child's answer goes through http_answer_into_pipe, which writes it whole;
-# - nothing ends a process yet (kill#16 only sets a pending bit; filed with
-#   agnos), so a child past the deadline is asked to stop, and runs until its
-#   upstream gives up (the peer bounds each silent receive at 30 s);
+# had one since 1.56.54.) Two things differ there:
+# - an agnos pipe is a 4080-byte ring, so the child's answer waits there for the loop
+#   under the call's deadline and not a client's (http_answer_into_pipe);
 # - SERVE_DETACH_CHILDREN_MAX bounds the children alive at once. The machine has
-#   16 process slots, and the agents need them.
+#   48 process slots since agnos 1.58.0 and 16 before, and the agents need them.
 var SERVE_DETACH_MAX_MS = 60000;
 var SERVE_RELAY_READS = 16;        # pipe reads relayed per wake, SERVE_REQ_MAX each
 
@@ -984,8 +978,8 @@ var SERVE_REAP_MAX = 256;
 var _srv_reap_pids: i64[256];
 var _srv_reap_n = 0;
 
-# Write all of `n` bytes to a client. 0, or -1 when it cannot take them
-# (gone, or stalled past SO_SNDTIMEO). agnos: in pieces (daimon_write_all).
+# Write all of `n` bytes to a client. 0, or -1 when it cannot take them (gone, or
+# stalled).
 fn _srv_send_all(fd, buf, n) {
     return daimon_write_all(fd, buf, n, daimon_now_ms() + SERVE_IDLE_MS);
 }
@@ -1034,7 +1028,7 @@ fn _srv_reap_tick() {
 # `kill` (it may still be running) and reaped once it has exited.
 fn _srv_detach_end(slot, kill) {
     var pid = load64(slot + 88);
-    if (kill == 1) { daimon_signal(pid, SIGKILL); }   # agnos: a request only, until agnos can end a process
+    if (kill == 1) { daimon_signal(pid, SIGKILL); }
     _srv_epoll(_SRV_EPOLL_DEL, load64(slot + 96), _SRV_TOKEN_PIPE0 + _srv_slot_index(slot));
     sys_close(load64(slot + 96));
     store64(slot + 88, 0);
@@ -1050,23 +1044,6 @@ fn _srv_detach_fail(cfd, code, action, msg) {
     return 0;
 }
 
-# Read a detached call's pipe: bytes read, 0 once every writer is gone,
-# -_SRV_EAGAIN while it is empty with a writer, other negatives for errors.
-# agnos (2.4.4): sys_read_nb, read#5 with a4 = 1. Since agnos 1.57.8 a read with
-# a4 = 0, which sys_read passes, waits on an empty pipe, and the loop then held
-# every client until the child answered (the guest test's health check, 15 s).
-# An older kernel answers -2 either way.
-fn _srv_pipe_read(fd, buf, len) {
-    #ifdef CYRIUS_TARGET_AGNOS
-    var n = sys_read_nb(fd, buf, len);
-    if (n == 0 - 2) { return 0 - _SRV_EAGAIN; }   # pipe_read: empty, a writer still open
-    #else
-    var n = sys_read(fd, buf, len);
-    while (n == 0 - _SRV_EINTR) { n = sys_read(fd, buf, len); }
-    #endif
-    return n;
-}
-
 # Relay what a detached call's child has written to its client. Returns 1 when
 # the call is over (answered, failed, or past its deadline if `timed_out`).
 fn _srv_relay(slot, timed_out) {
@@ -1075,8 +1052,8 @@ fn _srv_relay(slot, timed_out) {
     var buf = load64(slot + 16);   # the request is handled; its buffer is free
     var k = 0;
     while (k < SERVE_RELAY_READS) {
-        var n = _srv_pipe_read(pfd, buf, SERVE_REQ_MAX);
-        if (n == 0 - _SRV_EAGAIN) {
+        var n = daimon_pipe_read(pfd, buf, SERVE_REQ_MAX);
+        if (n == 0 - DAIMON_EAGAIN) {
             k = SERVE_RELAY_READS;   # nothing more yet
         } elif (n <= 0) {
             # The child has finished, or died. An answer that never began is 502.
@@ -1092,11 +1069,6 @@ fn _srv_relay(slot, timed_out) {
             }
             store64(slot + 104, load64(slot + 104) + n);
             k = k + 1;
-            #ifdef CYRIUS_TARGET_AGNOS
-            # The next read's first piece would follow this one's last at once
-            # (daimon_write_all yields only between its own pieces).
-            daimon_yield_ms(DAIMON_WRITE_GAP_MS);
-            #endif
         }
     }
     if (timed_out == 1) {

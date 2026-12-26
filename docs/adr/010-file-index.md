@@ -5,7 +5,7 @@
 **Context**: crab, the AGNOS file manager, needs a persisted, disk-wide view of files: an index, tags,
 ratings and smart folders ([the filing](../development/issues/archive/2026-09-23-crab-needs-a-file-index-tags-and-ranked-search.md),
 items 1–4; the addendum below covers item 5, ranked search). None of it existed. Four things constrain
-the answer: the HTTP API has no caller authentication until 2.6.x, daimon is one thread whose handlers
+the answer: the HTTP API has no caller authentication until 2.7.x, daimon is one thread whose handlers
 must not block (ADR-006), `alloc` never frees, and on agnos the machine has 16 process slots.
 
 ## Decision
@@ -64,12 +64,14 @@ running, `none` that it holds no index, and `building` that one is coming.
 ## Consequences
 
 - crab's item 3, a reach from a GUI client on agnos: HTTP, as now. Answers are paged and bounded
-  (8 KB of rows there), so the machine is not held by one write, and every kernel gap crab's filing
-  cites closed in agnos 1.57.7. The rate limit applies: 120 requests a minute per client on Linux.
+  (8 KB of rows there), so the loop is not held long by one write, and every kernel gap crab's filing
+  cites closed in agnos 1.57.7. The rate limit applies: 120 requests a minute per address (on agnos since
+  2.6.0), which every program on the machine shares.
 - Nothing watches the disk, so the index is an hour stale at worst. `indexed_at` says how stale it is,
   and a person's re-index does not wait.
-- `Power` on agnos is `unknown` and a walk runs, because the kernel has no power source to read (filed
-  with agnos, 2026-11-06).
+- `Power` on agnos was `unknown` through 2.5.6. Since 2.6.0 daimon asks `power_source`#114 (agnos 1.57.18), which
+  says `mains` for a machine that declares no battery and *cannot say* for one that may have one. Nothing there
+  says `battery` yet, so a laptop reads `unknown` and its walks run.
 
 ## Addendum — 2.5.5: a question in words
 
@@ -137,7 +139,9 @@ files it should find, and it would have needed a second pass over the whole inde
 
 **Biased int8, compared on the loop.** A word's vector is int8, stored plus 128, so a dot product needs no sign fix per
 byte: 26.4 ms with one, 7.7 without, over 41,200 files of 100 dimensions, and 6.8 unrolled by eight. So a question
-compares itself with every file, on the loop. A 1-bit prefilter was reasoned through and rejected: at 100 dimensions its
+compares itself with every file, on the loop. (Since 2.6.0 it is the compiler's `iv_dp8`, unsigned bytes times signed
+ones, sixteen at a time: 1.7 ms where the loop unrolled by eight took 12.5 in the same session. The loop stays for an
+x86 processor without SSE4.1.) A 1-bit prefilter was reasoned through and rejected: at 100 dimensions its
 noise is as large as the gap it would have to see.
 
 **A similarity means nothing by itself, so a file must stand out.** Measured on GloVe: the same 0.5 is the best answer one

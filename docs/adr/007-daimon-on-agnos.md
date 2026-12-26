@@ -1,8 +1,9 @@
 # ADR-007: daimon on AGNOS — the kernel's own primitives, a polled loop, and gaps filed rather than designed around
 
-**Status**: Accepted, with addenda for 2.4.1, 2.4.2, 2.4.3, 2.4.4 and 2.5.2 below. The 2.4.1 addendum
+**Status**: Accepted, with addenda for 2.4.1, 2.4.2, 2.4.3, 2.4.4, 2.5.2 and 2.6.0 below. The 2.4.1 addendum
 corrects decision 2, the 2.4.3 addendum replaces the 2.4.1 writer's 1 KB pieces, and the 2.4.4 addenda
-retire the 2.4.2 one and two rows of decision 3's table (the listener, and what ends a process).
+retire the 2.4.2 one and two rows of decision 3's table (the listener, and what ends a process). The
+2.6.0 addendum retires the rest of that table and the 2.4.3 writer.
 **Date**: 2026-09-23 (2.4.0)
 **Context**: AGNOS is daimon's primary target, but through 2.3.4 daimon only *built* for it. There an
 agent start answered 501, and the HTTP API ran on sandhi's sync loop. Mapping daimon's agent lifecycle
@@ -225,4 +226,42 @@ Two more rows of decision 3's table retire. daimon starts an agent with `sys_spa
 bytes in all. And `spawn_path`#43 now says why it refused: a full process table or no memory is
 room (503, the agent's status kept, as for a full channel table); anything else is the executable.
 The rows that stand are limits, pause and resume, captured output and the writer's pacing (roadmap
-2.7.x).
+2.7.x; adopted in 2.6.0, the next addendum).
+
+## Addendum — 2.6.0: the rest of the table
+
+Every interim of decision 3 is gone but one that costs nothing: daimon still waits with `pause`#14, though `sleep_ms`#41 has
+held up only its caller since agnos 1.57.7. The guest test runs agnos 1.58.2. On 1.57.17 the same test passes but for
+one check, the power source. What daimon does now, and where agnos is not Linux:
+
+| | how | what differs from Linux |
+|---|---|---|
+| limits | `spawn_limits`#107, armed last before the spawn. A refusal is `AGENT_OP_NO_LIMITS`, and nothing starts | memory counts in 2 MB steps, so a limit is rounded down to one. An agent past its CPU limit dies of SIGXCPU (152) |
+| pause and resume | signals 19 and 18, to the tree | a program the agent waits for in the foreground (`execwait`#37) cannot be stopped and runs on. `kill`#16 answers -2 then. The agent is stopped, so it is Paused, and `agent.pause.partial` is audited |
+| a signal to all an agent started | `kill`#16 with `KILL_TREE` | a process whose own parent is gone is no longer a descendant and is not reached, so `contained` stays `false` |
+| descriptors | `SPAWN_F_CLEANFD` | an agent has stdio and its channel |
+| captured output | a pipe, with `exec_redirect`#62 for fd 1 and again for fd 2 | the pipe holds 4080 bytes, not 64 KB, so an agent that prints more waits for the loop's next pass. It takes a second of daimon's 32 descriptors, so 13 agents fit where 16 do without it |
+| who is asking | `sock_peer`#106 | none: 120 requests a minute per address. Every local program is 127.0.0.1, so they share it, as on Linux |
+| an answer | one write, bounded by `sock_send_dl`#109 | none; 10 s for an answer, as on Linux |
+
+**The limits are armed last**, after the endowment and the redirects. All of these are one-shots that the next
+spawn takes, so a start that gives up in between must clear them, and `_agent_start_undo_agnos` is the one
+place that does.
+
+**A kernel without `sock_send_dl`#109 or `power_source`#114 is asked each time, and a refusal has an answer.** daimon
+does not remember that the call is missing. #109 came with 1.57.13. Before it each write of an answer is refused
+there first, then goes through the stdlib's `sock_send`#48, which waits without a bound of daimon's. #114 came with 1.57.18,
+and before it each poll finds the power `unknown`. `spawn_limits`#107, `sock_peer`#106 and the signals came with
+1.57.7, which daimon has needed since 2.4.4.
+
+**The 2.4.3 writer is gone.** It wrote 512 bytes at a time, 1 ms apart, because `sock_send`#48 held the CPU while
+it waited for room. It has not since 1.57.7. Measured with QEMU held to 30% of a CPU, where the old writer was
+found: the guest test passes with whole answers.
+
+*Rejected:*
+- **Undoing a pause that passed over a program** with a SIGCONT, and answering that it failed. An agent that runs its
+  work in the foreground could then never be paused.
+- **Reading `contained` as true because `KILL_TREE` exists.** A daemon that forks twice leaves the tree. On Linux
+  the cgroup still holds it.
+- **More than 8 KB of rows in one page of `GET /v1/files`.** The loop still waits while an answer is written: 11 ms
+  for 8 KB and 64 ms for 48 KB, measured in the guest.

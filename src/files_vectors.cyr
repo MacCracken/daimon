@@ -22,8 +22,8 @@
 # 256 distinct words of its first 64 KB, or its name alone without --index-content.
 #
 # EVERYTHING IS INTEGER, the same on every target, as BM25 is. A word's vector is
-# int8, stored biased by 128 so a dot product needs no sign fix per byte (measured:
-# 26.4 ms with one, 7.7 without, over 41,200 files of 100 dimensions).
+# int8, stored biased by 128: the unsigned side of the one instruction sequence that
+# compares a question with every file (`_fv_score`).
 #
 # THE FILE, whatever `--index-vectors` names:
 #     0   "DAIMON-VECTORS-1\n"
@@ -71,6 +71,9 @@ var _fv_name = 0;          # cstr
 var _fv_sum = 0;           # kept: i64 * dims
 var _fv_sum_n = 0;
 var _fv_q = 0;             # kept: the question's vector
+var _fv_qs = 0;            # kept: the same vector as signed bytes
+var _fv_qs_bias = 0;       # 128 times the sum of its values
+var _fv_dp8 = 0;           # whether this processor runs iv_dp8
 
 var _fvb_fd = 0 - 1;
 var _fvb_buffer = 0;
@@ -178,7 +181,9 @@ fn files_vectors_open(path) {
     memcpy(name, &hdr + 48, FV_NAME_MAX);
     _fv_sum = alloc(dims * 8);
     _fv_q = alloc(dims);
-    if ((_fv_sum == 0) || (_fv_q == 0)) { return 0 - 1; }
+    _fv_qs = alloc(dims);
+    if ((_fv_sum == 0) || (_fv_q == 0) || (_fv_qs == 0)) { return 0 - 1; }
+    _fv_dp8 = _fv_cpu_has_dp8();
     _fv_slot = body;
     _fv_term = term_at;
     _fv_wgt = wgt_at;
@@ -280,7 +285,8 @@ fn _fv_finish(out) {
 }
 
 # Two biased vectors' dot product: FV_FULL for one with itself, about 0 for two
-# unrelated. Eight at a time: a query's whole cost is this loop.
+# unrelated. A question is compared with every file by _fv_score, which needs this
+# only on a processor without the instructions; the tests take its answer as right.
 fn _fv_dot(a, b, n) {
     var s = 0;
     var i = 0;
@@ -300,6 +306,47 @@ fn _fv_dot(a, b, n) {
         i = i + 1;
     }
     return s;
+}
+
+# Whether iv_dp8 runs here, from CPUID: the highest leaf, and leaf 1's ECX. It is
+# compiled to SSE4.1 and SSSE3 instructions, and faults on a processor without them.
+fn _fv_dp8_rule(max_leaf, ecx) {
+    if (max_leaf < 1) { return 0; }
+    if (((ecx >> 9) & 1) == 0) { return 0; }      # SSSE3
+    return (ecx >> 19) & 1;                       # SSE4.1
+}
+
+fn _fv_cpu_has_dp8() {
+    #ifdef CYRIUS_ARCH_X86
+    return _fv_dp8_rule(_simd_cpuid(0, 0), _simd_cpuid(1, 2));
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    return 1;                                     # NEON, which every aarch64 has
+    #endif
+    return 0;
+}
+
+# Make the question's vector ready to be compared: iv_dp8 multiplies unsigned bytes
+# by signed ones. A row is stored as value + 128, which is the unsigned side, so only
+# the question is converted, and what its 128 adds to every score is taken out once.
+fn _fv_question_ready() {
+    var sum = 0;
+    var i = 0;
+    while (i < _fv_dims) {
+        var v = load8(_fv_q + i) - 128;
+        store8(_fv_qs + i, v);
+        sum = sum + v;
+        i = i + 1;
+    }
+    _fv_qs_bias = 128 * sum;
+    return 0;
+}
+
+# The question's dot product with one file's vector: _fv_dot's answer, sixteen bytes
+# at a time. A question's whole cost is this, once per file.
+fn _fv_score(row) {
+    if (_fv_dp8 == 1) { return iv_dp8(row, _fv_qs, _fv_dims) - _fv_qs_bias; }
+    return _fv_dot(_fv_q, row, _fv_dims);
 }
 
 # The vector of the file whose words are in the per-file table, for record `idx`.

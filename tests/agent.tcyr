@@ -468,7 +468,7 @@ assert_eq(is_ok(s_t), 1, "start: a PENDING agent starts");
 assert_eq(agent_status(la), AGENT_RUNNING, "start: RUNNING");
 assert_eq(agent_pid(la), s_pid, "start: the pid is recorded");
 assert(agent_started_at(la) > 0, "start: started_at is stamped");
-assert_eq(agent_limits_enforced(la), 1, "start: its process runs under its limits (Linux; not agnos yet)");
+assert_eq(agent_limits_enforced(la), 1, "start: its process runs under its limits");
 assert_eq(_t_wait_file(_t_ready(user_exe, s_pid)), 1, "start: the agent is running its program");
 var re_t, re_v = agent_start(la, 0, 0);
 assert_eq(re_v, AGENT_OP_BAD_STATE, "start: a RUNNING agent cannot be started again");
@@ -498,6 +498,19 @@ assert_eq(agent_exit_code(la), 0, "stop: exited 0 through its own SIGTERM handle
 assert_eq(agent_pid(la), 0, "stop: the reaped pid is cleared — never signalled again");
 assert(took < AGENT_STOP_GRACE_MS, "stop: a paused agent was not left to the SIGKILL deadline");
 assert_eq(sys_kill(s_pid, 0), 0 - 3, "stop: the process is gone (ESRCH), not a zombie");
+
+# A signal that cannot be delivered is an error, and the status stays what it was.
+# (No kernel gives a process this pid: PID_MAX_LIMIT is 4194304.)
+var lgone = agent_handle_new(agent_next_id(), str_from("gone"));
+agent_set_pid(lgone, 4194305);
+agent_set_status(lgone, AGENT_RUNNING);
+var pg_t, pg_v = agent_pause(lgone);
+assert_eq(pg_v, AGENT_OP_SIGNAL, "pause: a process that is not there is an error");
+assert_eq(agent_status(lgone), AGENT_RUNNING, "... and the agent is not PAUSED");
+agent_set_status(lgone, AGENT_PAUSED);
+var rg_t, rg_v = agent_resume(lgone);
+assert_eq(rg_v, AGENT_OP_SIGNAL, "resume: a process that is not there is an error");
+assert_eq(agent_status(lgone), AGENT_PAUSED, "... and the agent is not RUNNING");
 assert_eq(agent_reap(la), 0, "reap: nothing to reap once stopped");
 
 # STOPPED -> start again.

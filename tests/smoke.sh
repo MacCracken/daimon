@@ -9,6 +9,19 @@
 SMOKE_EXIT=0
 mkdir -p build
 cyrius build src/main.cyr build/daimon >/dev/null 2>&1 || { echo "smoke: build failed"; exit 1; }
+# Wait, up to 10 s, until something listens on a port of this machine. For the servers
+# this script starts beside daimon: a first python3 can take over a second to start, and
+# a call forwarded before that is a 502. (curl answers 7 for a connection refused.)
+wait_port() {
+    wp=0
+    while [ $wp -lt 100 ]; do
+        curl -s -o /dev/null --max-time 0.2 "http://127.0.0.1:$1/"
+        [ $? -ne 7 ] && return 0
+        wp=$((wp + 1)); sleep 0.1
+    done
+    echo "  nothing listens on port $1"
+    return 1
+}
 echo ""
 echo "=== libro MCP tools integration smoke ==="
 # 127.0.0.1, not localhost, throughout: curl tries ::1 first and daimon binds
@@ -141,8 +154,8 @@ VE=$(curl -s --max-time 2 "$R/v1/metrics" | grep -o '"vector_entries":[0-9]*' | 
 reg_check "metrics vector_entries after one ingest" "$VE" "1"
 
 # 2.2.3 — the RAG query answer is valid JSON even when ingested text carried
-# raw control bytes (TAB, 0x01).
-printf '{"text":"alpha\tbeta\001gamma"}' | curl -s -o /dev/null --max-time 2 -X POST "$R/v1/rag/ingest" --data-binary @-
+# control bytes (TAB, 0x01).
+curl -s -o /dev/null --max-time 2 -X POST "$R/v1/rag/ingest" --data-binary '{"text":"alpha\tbeta\u0001gamma"}'
 RAWCTL=$(curl -s --max-time 2 -X POST "$R/v1/rag/query" -d '{"query":"alpha"}' | tr -d '\n' | LC_ALL=C grep -c '[[:cntrl:]]')
 reg_check "rag query answer has no raw control byte" "$RAWCTL" "0"
 
@@ -364,12 +377,16 @@ js_has "a field after a nested object is read" \
 js_code "a body that is not JSON is 400"   "$(jcode -X POST "$J/v1/agents" -d 'name=formish')" "400"
 js_code "a duplicate key is 400"           "$(jcode -X POST "$J/v1/agents" -d '{"name":"a","name":"b"}')" "400"
 js_code "U+0000 in a field is 400"         "$(jcode -X POST "$J/v1/agents" --data-binary '{"name":"a\u0000b"}')" "400"
+js_code "a raw control byte in a string is 400" \
+  "$(printf '{"name":"a\001b"}' | jcode -X POST "$J/v1/agents" --data-binary @-)" "400"
+js_code "a byte that is not UTF-8 is 400" \
+  "$(printf '{"name":"caf\351"}' | jcode -X POST "$J/v1/agents" --data-binary @-)" "400"
 js_code "an escaped-slash callback_url registers (was refused)" \
   "$(jcode -X POST "$J/v1/mcp/tools" --data-binary '{"name":"slashy","description":"d","callback_url":"http:\/\/127.0.0.1:9\/"}')" "201"
 js_has "mcp call follows the TOP-LEVEL name, not a nested one" \
   "$(curl -s --max-time 10 -X POST "$J/v1/mcp/call" -d '{"arguments":{"x":1,"name":"libro_export"},"name":"libro_verify"}')" \
   '{\"ok\":true}'
-printf '{"text":"alpha\tbeta\001gamma"}' | curl -s -o /dev/null --max-time 10 -X POST "$J/v1/rag/ingest" --data-binary @-
+curl -s -o /dev/null --max-time 10 -X POST "$J/v1/rag/ingest" --data-binary '{"text":"alpha\tbeta\u0001gamma"}'
 js_has "a control byte comes back escaped (was dropped)" \
   "$(curl -s --max-time 10 -X POST "$J/v1/rag/query" -d '{"query":"alpha"}')" 'beta\u0001gamma'
 curl -s -o /dev/null --max-time 10 -X POST "$J/v1/scheduler/nodes" -d '{"node_id":"js-n1","total_cpu":1,"total_memory_mb":256}'
@@ -657,6 +674,7 @@ ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
     python3 "$DT_DIR/slow_mcp.py" 18094 >/dev/null 2>&1 &
     DT_UP=$!
+    wait_port 18094
     BOTE_SEARXNG_URL=http://127.0.0.1:18094 ./build/daimon serve 18093 >/dev/null 2>&1 &
     DT_SRV=$!
     DT=http://127.0.0.1:18093
@@ -1135,15 +1153,18 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
-        body = json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32601,
-            "message": "no such \"tool\" here"}}).encode()
+        # The path picks the message, as the bytes to stand between its quotes.
+        code, text = {"/tab": (-32000, b"disk\tfull"), "/latin1": (-32000, b"caf\xe9 closed"),
+            "/nul": (-32000, b"cut\\u0000here"), "/nocode": (0, b"caf\xe9 shut")}.get(
+            self.path, (-32601, b"no such \\\"tool\\\" here"))
+        body = b'{"jsonrpc":"2.0","id":%d,"error":{"code":%d,"message":"%s"}}' % (req.get("id") or 0, code, text)
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
 HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
     python3 "$RE_DIR/err_mcp.py" 18098 >/dev/null 2>&1 &
     RE_UP=$!
-    sleep 0.3
+    wait_port 18098
     ./build/daimon serve 18099 --data-dir "$RE_DIR/d1" >/dev/null 2>&1 &
     RE_SRV=$!
     i=0
@@ -1163,6 +1184,22 @@ PY
     re_has "⛔ a forwarded read keeps the server's code" "$RE_OUT" '"code":-32601'
     re_has "... and its words" "$RE_OUT" 'no such \"tool\" here'
     re_has "... answered 502, as the guide says" "$RE_OUT" 'HTTP=502'
+    # A server that puts a raw tab, or a byte that is not UTF-8, in its message: a request
+    # with one is 400, and what another server says is still told.
+    re_call() {
+        curl -s -o /dev/null --max-time 2 -X POST http://127.0.0.1:18099/v1/mcp/tools \
+            -d "{\"name\":\"e-$1\",\"description\":\"d\",\"callback_url\":\"http://127.0.0.1:18098/$1\"}"
+        curl -s --max-time 5 -w ' HTTP=%{http_code}' -X POST http://127.0.0.1:18099/v1/mcp/call \
+            -d "{\"name\":\"e-$1\",\"arguments\":{}}"
+    }
+    re_has "⛔ a server's message with a raw tab is told, escaped" "$(re_call tab)" '"text":"disk\tfull"'
+    re_has "⛔ ... one with a byte that is not UTF-8, as U+FFFD" "$(re_call latin1)" '"text":"caf\ufffd closed"'
+    re_has "... and one with an escaped U+0000 whole" "$(re_call nul)" '"text":"cut\u0000here"'
+    re_has "... and a 502's words are UTF-8 too" "$(re_call nocode)" '"code":502,"upstream":"caf\ufffd shut"'
+    curl -s --max-time 2 -X POST http://127.0.0.1:18099/v1/mcp/resources \
+        -d '{"uri":"x://tab","name":"n","description":"d","callback_url":"http://127.0.0.1:18098/tab"}' >/dev/null
+    RE_OUT=$(curl -s --max-time 5 -X POST http://127.0.0.1:18099/v1/mcp/resources/read -d '{"uri":"x://tab"}')
+    re_has "⛔ ... a forwarded read's too" "$RE_OUT" '"error":"disk\tfull","code":-32000'
     kill $RE_SRV 2>/dev/null; wait $RE_SRV 2>/dev/null
 
     ./build/daimon serve 18099 --data-dir "$RE_DIR/d2" --mcp-callback-host 127.0.0.1 >/dev/null 2>&1 &
@@ -1183,6 +1220,29 @@ else
     echo "  SKIP: python3 is not installed"
 fi
 if [ $RE_OK -ne 1 ]; then echo "  relayed error smoke FAILED"; SMOKE_EXIT=1; fi
+
+echo "=== the rate limit is each address's own (VULN-009) ==="
+RL_PORT=18100
+RL_OK=1
+RL_DIR=$(mktemp -d)
+./build/daimon serve $RL_PORT --data-dir "$RL_DIR" >/dev/null 2>&1 &
+RL_SRV=$!
+i=0
+while [ $i -lt 25 ] && ! curl -s --interface 127.0.0.3 --max-time 1 http://127.0.0.1:$RL_PORT/v1/health >/dev/null 2>&1; do i=$((i + 1)); sleep 0.1; done
+rl_check() {
+    printf "  %s: " "$1"
+    if [ "$2" = "$3" ]; then echo "PASS"; else echo "FAIL (got '$2', want '$3')"; RL_OK=0; fi
+}
+rl_code() { curl -s -o /dev/null -w '%{http_code}' --interface "$1" --max-time 5 http://127.0.0.1:$RL_PORT/v1/health; }
+# An address's minute starts at its first request, and 125 take far less.
+RL_GOT=$(curl -s -o /dev/null -w '%{http_code}\n' --interface 127.0.0.1 --max-time 30 \
+    "http://127.0.0.1:$RL_PORT/v1/health?n=[1-125]" | sort | uniq -c | awk '{ printf "%s:%s ", $2, $1 }')
+rl_check "the 121st request of a minute is refused" "$RL_GOT" "200:120 429:5 "
+rl_check "... to that address" "$(rl_code 127.0.0.1)" "429"
+rl_check "... and not to another" "$(rl_code 127.0.0.2)" "200"
+kill $RL_SRV 2>/dev/null; wait $RL_SRV 2>/dev/null
+rm -rf "$RL_DIR"
+if [ $RL_OK -ne 1 ]; then echo "  rate limit smoke FAILED"; SMOKE_EXIT=1; fi
 
 echo "=== 2.4.2 agent containment (a cgroup per agent) ==="
 # tests/containment.sh: a stop reaches a process that left the agent's group, an

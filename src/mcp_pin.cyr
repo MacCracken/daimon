@@ -32,7 +32,7 @@
 # and returns with a new definition is exactly the swap.
 #
 # ⚠ TRUST ON FIRST USE, as the client's own pins are. The first registration of a
-# name is believed. Caller identity (roadmap 2.6.x) is what could say who made it.
+# name is believed. Caller identity (roadmap 2.7.x) is what could say who made it.
 #
 # Only two things move a pin:
 # - a new binary, for a builtin: its definition is the binary's, and installing
@@ -98,6 +98,7 @@ var _pin_path = 0;            # the store's path (cstr), 0 when none can be writ
 var _pin_buf = 0;             # kept: a flush rebuilds the whole file into it
 var _pin_buf_cap = 0;
 var _pin_dropped = 0;         # tools served `unpinned`
+var _pin_left_out = 0;        # rows whose tool nothing can register again
 var _pin_accepts = 0;         # vec of McpAccept, in order: they follow the pins in the file
 var _pin_data_dir = 0;        # cstr: where the consumers file is
 var _pin_tron = 0;            # TRon, from `serve --tron-policy`, or 0: nobody may accept
@@ -110,6 +111,7 @@ fn mcp_pins_init() {
     _pin_state = MCP_PIN_UNBOUND;
     _pin_path = 0;
     _pin_dropped = 0;
+    _pin_left_out = 0;
     _mcp_pin_summary = 0;
     _mcp_accepts = map_new();
     _pin_accepts = vec_new();
@@ -308,8 +310,9 @@ fn _pin_hex_ok(s) {
 }
 
 # A row naming a consumer: what it accepted. Held in `accepts` until the whole file
-# passes. Returns 1, or 0 for one the store's writer could not have made.
-fn _pin_parse_accept(root, cv, seen, accepts) {
+# passes. Returns 1, or 0 for one the store's writer could not have made. `raw` and
+# `most` are _pin_parse_row's.
+fn _pin_parse_accept(root, cv, raw, most, seen, accepts) {
     var nv = bayan_json_v_obj_get_by_cstr(root, "name");
     var sv = bayan_json_v_obj_get_by_cstr(root, "sha256");
     var av = bayan_json_v_obj_get_by_cstr(root, "accepted_at");
@@ -319,10 +322,14 @@ fn _pin_parse_accept(root, cv, seen, accepts) {
     var consumer = str_cstr(bayan_json_v_str(cv));
     var name = bayan_json_v_str(nv);
     if (mcp_consumer_name_ok(consumer) == 0) { return 0; }
-    if ((str_len(name) == 0) || (str_len(name) > MCP_PIN_NAME_MAX)) { return 0; }
+    if ((str_len(name) == 0) || (str_len(name) > most)) { return 0; }
     var sha = bayan_json_v_str(sv);
     if (_pin_hex_ok(sha) == 0) { return 0; }
     if (bayan_json_v_int(av) < 0) { return 0; }
+    if (raw == 1) {
+        _pin_left_out = _pin_left_out + 1;
+        return 1;
+    }
     var name_c = str_cstr(name);
     if (strlen(name_c) != str_len(name)) { return 0; }
     var key = mcp_accept_key(consumer, name_c);
@@ -339,12 +346,26 @@ fn _pin_parse_accept(root, cv, seen, accepts) {
 
 # One row of a verified file into `out` (a vec of McpPin not yet published), or
 # `accepts`. Returns 1, or 0 for a row the store's writer could not have made.
+#
+# Before 2.6.0 a tool could be registered under a name with bytes that are not UTF-8,
+# and its rows are in the store. Such a row is checked as any other and then left out.
+# That opens no way round the pin: a body with such a name is no JSON to the parser any
+# more, so nothing can be registered under it again.
 fn _pin_parse_row(line, len, seen, out, accepts) {
+    var raw = 0;
+    var most = MCP_PIN_NAME_MAX;
+    var spelled = json_percent_raw(line, len);
+    if (spelled != 0) {
+        raw = 1;
+        most = MCP_PIN_NAME_MAX * 3;      # `%xx` for each such byte
+        line = str_data(spelled);
+        len = str_len(spelled);
+    }
     var root = bayan_json_v_parse_buf(line, len);
     if (root == 0) { return 0; }
     if (bayan_json_v_is_obj(root) == 0) { return 0; }
     var cv = bayan_json_v_obj_get_by_cstr(root, "consumer");
-    if (cv != 0) { return _pin_parse_accept(root, cv, seen, accepts); }
+    if (cv != 0) { return _pin_parse_accept(root, cv, raw, most, seen, accepts); }
     var nv = bayan_json_v_obj_get_by_cstr(root, "name");
     var sv = bayan_json_v_obj_get_by_cstr(root, "sha256");
     var av = bayan_json_v_obj_get_by_cstr(root, "pinned_at");
@@ -354,9 +375,13 @@ fn _pin_parse_row(line, len, seen, out, accepts) {
     var name = bayan_json_v_str(nv);
     var sha = bayan_json_v_str(sv);
     var at = bayan_json_v_int(av);
-    if ((str_len(name) == 0) || (str_len(name) > MCP_PIN_NAME_MAX)) { return 0; }
+    if ((str_len(name) == 0) || (str_len(name) > most)) { return 0; }
     if (_pin_hex_ok(sha) == 0) { return 0; }
     if (at < 0) { return 0; }
+    if (raw == 1) {
+        _pin_left_out = _pin_left_out + 1;
+        return 1;
+    }
     var name_c = str_cstr(name);
     if (strlen(name_c) != str_len(name)) { return 0; }   # a NUL in the name
     if (map_get(seen, name_c) != 0) { return 0; }        # a name twice
@@ -456,7 +481,14 @@ fn mcp_pins_open(data_dir, reg) {
         if (n != 0 - 2) {
             var ok = 0;
             if (n >= 0) { ok = _pin_load(_pin_buf, n); }
-            if (ok == 1) { _pin_state = MCP_PIN_LOADED; }
+            if (ok == 1) {
+                _pin_state = MCP_PIN_LOADED;
+                if (_pin_left_out > 0) {
+                    sakshi_warn("tool pins whose names are not UTF-8 were left out", 49);
+                    daimon_audit(SEV_WARNING, "mcp", "mcp.pin.store.left_out",
+                      "tool pins whose names are not UTF-8, which no registration can use");
+                }
+            }
             else {
                 _pin_path = 0;
                 _pin_state = MCP_PIN_REJECTED;

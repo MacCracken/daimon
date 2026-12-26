@@ -221,13 +221,19 @@ assert_eq(http_body_json(0), 0, "no body");
 assert(_b("{\"meta\":{\"k\":\"a\\u0000b\"},\"name\":\"n\"}") != 0,
   "U+0000 in a NESTED string is left alone (daimon reads top-level fields only)");
 assert(_b("{\"a\":{\"k\":1},\"b\":{\"k\":2}}") != 0, "the same key in two nested objects is fine");
-# Raw control bytes inside a string: the typed parser accepts them, as the
-# flat one did — tests/smoke.sh's RAG check depends on it.
+# Raw control bytes and bytes that are not UTF-8 inside a string are no JSON (RFC
+# 8259), and refused since bayan 1.11.2. Through daimon 2.5.6 both were taken.
 var rb = "{\"t\":\"a b\"}";
 var rawbuf = alloc(16);
 memcpy(rawbuf, rb, strlen(rb));
 store8(rawbuf + 7, 1);                  # the space between a and b becomes 0x01
-assert(http_body_json(str_new(rawbuf, strlen(rb))) != 0, "a raw control byte inside a string is accepted");
+assert_eq(http_body_json(str_new(rawbuf, strlen(rb))), 0, "⛔ a raw control byte inside a string is refused");
+store8(rawbuf + 7, 0xE9);
+assert_eq(http_body_json(str_new(rawbuf, strlen(rb))), 0, "⛔ and a byte that is not UTF-8");
+store8(rawbuf + 7, 127);
+assert(http_body_json(str_new(rawbuf, strlen(rb))) != 0, "DEL is text to JSON");
+assert(_b("{\"t\":\"a\\u0001\\tb\\u00e9\"}") != 0, "each is taken when it is written as an escape");
+assert_eq(_b("{\"n\":1e400}"), 0, "a number no double holds");
 
 # Field readers.
 var r7 = _b("{\"s\":\"x\",\"n\":7,\"f\":7.9,\"ns\":\"42\",\"neg\":-5,\"t\":true,\"z\":null,\"o\":{\"k\":[1,\"2\"]}}");

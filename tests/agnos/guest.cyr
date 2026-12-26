@@ -6,11 +6,11 @@
 #     GUEST DONE <failures>
 # which run.sh reads from the serial console, and exits with that count.
 #
-# What it pins: start (spawn_path#43), reap (waitpid#4), stop (kill#16 SIGTERM
-# to an agent that honours it), the refusals agnos needs (a name with a space,
-# a command line over 127 bytes, pause), and what agnos cannot do yet: end an
-# agent that ignores SIGTERM. 2.4.1: how many agents the machine holds, that a
-# start past that is refused cleanly, and that every slot and channel comes back.
+# What it pins: start (spawn_path#43), reap (waitpid#4), stop (kill#16 SIGTERM to an
+# agent that honours it, SIGKILL to one that does not) and the refusal agnos needs (an
+# argv over 1024 bytes). 2.4.1: how many agents the machine holds, that a start past
+# that is refused cleanly, and that every slot and channel comes back. 2.6.0: limits,
+# pause and resume, what an agent started, its descriptors and its captured output.
 #
 # Every wait is for a condition, with a deadline far past what it needs here:
 # CI runs this under emulation on a slower machine (2.4.1).
@@ -31,6 +31,7 @@ include "lib/syscalls.cyr"
 include "lib/args.cyr"
 include "lib/math.cyr"
 include "lib/process.cyr"
+include "lib/net.cyr"
 include "lib/sakshi.cyr"
 include "lib/libro.cyr"
 include "lib/assert.cyr"
@@ -46,8 +47,8 @@ fn _g_say(s) {
     return 0;
 }
 
-# Let `ms` pass WITHOUT holding the CPU. sleep_ms#41 disables preemption for the
-# whole sleep, so the agents this test waits for would not run meanwhile;
+# Let `ms` pass WITHOUT holding the CPU. Through agnos 1.57.6 sleep_ms#41 held it for
+# the whole sleep, so the agents this test waits for would not have run meanwhile;
 # pause#14 yields to a ready process first.
 fn _g_wait(ms) {
     var t0 = daimon_now_ms();
@@ -72,12 +73,63 @@ fn _g_stop(h, ms) {
     return done;
 }
 
-# The live processes in agnos's table (proclist#99). An exited process its
-# parent has not reaped still holds its slot and is not listed: agnos has no
-# zombie state.
-var _g_pl: u8[2048];
+# The processes in agnos's table (proclist#99), an exited one its parent has not
+# reaped included (state 7, since agnos 1.57.7).
+var _G_PL_MAX = 128;
+var _g_pl: u8[8192];
 fn _g_live_procs() {
-    return sys_proclist(&_g_pl, 32);
+    return sys_proclist(&_g_pl, _G_PL_MAX);
+}
+
+# The state of process `pid` in it, or -1 when there is none.
+fn _g_state(pid) {
+    var n = _g_live_procs();
+    var i = 0;
+    while (i < n) {
+        if (load64(&_g_pl + i * 64) == pid) { return load64(&_g_pl + i * 64 + 8); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# The pid of the process whose parent is `ppid`, or 0.
+fn _g_child_of(ppid) {
+    var n = _g_live_procs();
+    var i = 0;
+    while (i < n) {
+        if (load64(&_g_pl + i * 64 + 16) == ppid) { return load64(&_g_pl + i * 64); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Wait until process `pid` is in `state` (or not, with `want` 0), or `ms` pass.
+# Returns 1 if it came to that.
+fn _g_wait_state(pid, state, want, ms) {
+    var t0 = daimon_now_ms();
+    while (daimon_now_ms() - t0 <= ms) {
+        var is = 0;
+        if (_g_state(pid) == state) { is = 1; }
+        if (is == want) { return 1; }
+        _g_wait(10);
+    }
+    return 0;
+}
+
+# Start a user agent of this name under these limits. Returns its handle, or 0.
+fn _g_named(id, name, mem, cpu) {
+    var h = agent_handle_new(id, str_from(name));
+    var r_t, r_v = agent_start(h, mem, cpu);
+    if (is_err_result(r_t) == 1) { return 0; }
+    return h;
+}
+
+# The exit code of an agent of this name once it has ended, or -1.
+fn _g_run(id, name, mem, cpu) {
+    var h = _g_named(id, name, mem, cpu);
+    if (h == 0) { return 0 - 1; }
+    if (_g_reap(h, 30000) == 0) { return 0 - 1; }
+    return agent_exit_code(h);
 }
 
 # The live processes' names, from the last _g_live_procs: "name(pid) ...".
@@ -131,6 +183,18 @@ fn _g_restart(v) {
     while (i < vec_len(v)) {
         var r_t, r_v = agent_start(vec_get(v, i), 0, 0);
         if (is_ok(r_t) == 1) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# How many output pipes daimon still holds open.
+fn _g_open_outputs() {
+    var outs = _ipc_output_list();
+    var n = 0;
+    var i = 0;
+    while (i < vec_len(outs)) {
+        if (load64(vec_get(outs, i) + 32) == 1) { n = n + 1; }
         i = i + 1;
     }
     return n;
@@ -223,7 +287,7 @@ var r1_t, r1_v = agent_start(h1, 0, 0);
 assert_eq(is_ok(r1_t), 1, "agnos: a user agent starts (spawn_path#43)");
 assert(r1_v > 0, "agnos: ... and has a pid");
 assert_eq(agent_status(h1), AGENT_RUNNING, "agnos: ... RUNNING");
-assert_eq(agent_limits_enforced(h1), 0, "agnos: ... without its limits (agnos has none yet)");
+assert_eq(agent_limits_enforced(h1), 1, "agnos: ... under its limits (spawn_limits#107)");
 var tf = daimon_now_ms();
 while (ipc_published_count() < 1 && daimon_now_ms() - tf < 20000) { _g_wait(10); }
 assert_eq(ipc_channel_count(), 1, "agnos: its channel is open (CH_MINT, CH_ENDOW)");
@@ -279,21 +343,172 @@ var r4_t, r4_v = agent_start(h4, 0, 0);
 assert_eq(r4_v, AGENT_OP_ARGS, "agnos: an argv over 1024 bytes is refused");
 assert_eq(agent_status(h4), AGENT_PENDING, "agnos: ... and the agent stays PENDING");
 
-# --- pause is refused; the agent is then stopped ------------------------------
+# --- pause and resume (2.6.0; refused before, when SIGSTOP stopped nothing) ----
 var h5 = agent_handle_new(5, str_from("pausable"));
 var r5_t, r5_v = agent_start(h5, 0, 0);
 assert_eq(is_ok(r5_t), 1, "agnos: another user agent starts");
 var p5_t, p5_v = agent_pause(h5);
-assert_eq(p5_v, AGENT_OP_UNSUPPORTED, "agnos: pause is refused (SIGSTOP stops nothing there yet)");
-assert_eq(agent_status(h5), AGENT_RUNNING, "agnos: ... and the agent keeps RUNNING");
+assert_eq(is_ok(p5_t), 1, "agnos: it is paused (kill#16, SIGSTOP)");
+assert_eq(agent_status(h5), AGENT_PAUSED, "agnos: ... PAUSED");
+assert_eq(_g_wait_state(agent_pid(h5), PROCLIST_STOPPED, 1, 5000), 1, "agnos: ... and the kernel says it is stopped");
+assert_eq(agent_is_alive(h5), 1, "agnos: ... and alive");
+assert_eq(agent_reap(h5), 0, "agnos: ... with nothing to reap");
+var u5_t, u5_v = agent_resume(h5);
+assert_eq(is_ok(u5_t), 1, "agnos: it is resumed (SIGCONT)");
+assert_eq(_g_wait_state(agent_pid(h5), PROCLIST_STOPPED, 0, 5000), 1, "agnos: ... and runs again");
+var p5b_t, p5b_v = agent_pause(h5);
+assert_eq(is_ok(p5b_t), 1, "agnos: ... paused a second time");
 agent_stop_begin(h5, "test");
-assert_eq(_g_stop(h5, 20000), 1, "agnos: ... then stops");
+assert_eq(_g_stop(h5, 20000), 1, "agnos: a paused agent is stopped");
 assert_eq(agent_status(h5), AGENT_STOPPED, "agnos: ... STOPPED");
+assert_eq(agent_exit_code(h5), 0, "agnos: ... with its own exit code: it was continued to see SIGTERM");
+
+# --- limits (2.6.0) -------------------------------------------------------------
+assert_eq(_g_run(20, "burner", 0, 1), 128 + 24, "agnos: an agent past its CPU limit is ended (SIGXCPU)");
+# The kernel counts memory in 2 MB steps, the agent's image and stack included, so
+# what an agent can map grows by exactly what its limit does.
+var map32 = _g_run(21, "mapper", 33554432, 0);
+var map64 = _g_run(22, "mapper", 67108864, 0);
+assert(map32 > 0 && map32 < 16, "agnos: an agent limited to 32 MB maps less than 32 MB");
+assert_eq(map64 - map32, 16, "agnos: ... and one limited to 64 MB maps 32 MB more");
+var h23 = agent_handle_new(23, str_from("mapper"));
+var r23_t, r23_v = agent_start(h23, 2097152, 0);
+assert_eq(r23_v, AGENT_OP_NO_EXEC, "agnos: an agent whose limit its executable does not fit is refused");
+assert_eq(agent_status(h23), AGENT_FAILED, "agnos: ... FAILED");
+var trail = chain_entries(daimon_audit_chain());
+var last23 = vec_get(trail, vec_len(trail) - 1);
+assert_eq(str_contains(entry_details(last23), str_from("does not fit its memory limit")), 1,
+  "agnos: ... and the audit says why");
+assert_eq(ipc_channel_count(), 0, "agnos: ... and its channel is closed");
+var r23b_t, r23b_v = agent_start(h23, 0 - 8192, 0);
+assert_eq(r23b_v, AGENT_OP_NO_LIMITS, "agnos: limits the kernel refuses to arm refuse the start (VULN-010)");
+assert_eq(agent_status(h23), AGENT_FAILED, "agnos: ... leaving the agent's status alone");
+assert_eq(_g_run(24, "mapper", 0, 0), 100, "agnos: a refusal's limits do not stay armed for the next agent");
+
+# --- its descriptors: stdio and its channel, whatever daimon has open (2.6.0) ---
+var spare1 = file_open("/bin/guest", 0, 0);
+var spare2 = file_open("/bin/guest", 0, 0);
+assert(spare1 > 2 && spare2 > 2, "agnos: (this process has two files open)");
+assert_eq(_g_run(25, "fdcount", 0, 0), 0, "agnos: an agent is given none of them (SPAWN_F_CLEANFD)");
+sys_close(spare1);
+sys_close(spare2);
+
+# --- its output, captured (2.6.0) -------------------------------------------------
+agent_set_output_mode(AGENT_OUTPUT_CAPTURE);
+assert_eq(_g_run(26, "talker", 0, 0), 0, "agnos: an agent writes more than a pipe holds, and exits 0");
+var tco = daimon_now_ms();
+while (ipc_output_total("26") < 10011 && daimon_now_ms() - tco < 10000) { _g_wait(10); }
+assert_eq(ipc_output_total("26"), 10011, "agnos: every byte of its stdout and stderr is captured");
+var out26 = ipc_output_text("26");
+assert(out26 != 0, "agnos: ... and kept");
+if (out26 != 0) {
+    assert_eq(str_starts_with(out26, str_from("FIRSTaaa")), 1, "agnos: ... from the first");
+    assert_eq(str_ends_with(out26, str_from("aaaLAST\nand stderr\n")), 1, "agnos: ... to the last, in order");
+}
+ipc_output_forget("26");
+assert_eq(_g_run(27, "fdcount", 0, 0), 0, "agnos: with capture an agent has no other descriptor either");
+ipc_output_forget("27");
+# A start refused after its output was arranged leaves nothing arranged for the next
+# program this one starts: a process may have 4 redirects waiting, and all 4 are free.
+var h29 = agent_handle_new(29, str_from("talker"));
+var r29_t, r29_v = agent_start(h29, 0 - 8192, 0);
+assert_eq(r29_v, AGENT_OP_NO_LIMITS, "agnos: a start with capture refused for its limits");
+var rfree = 0;
+var ri = 10;
+while (ri < 14) {
+    if (sys_exec_redirect_add(ri, 1) == 0) { rfree = rfree + 1; }
+    ri = ri + 1;
+}
+sys_exec_redirect_clear();
+assert_eq(rfree, 4, "agnos: ... leaves no redirect waiting");
+agent_set_output_mode(AGENT_OUTPUT_INHERIT);
+
+# --- what an agent started is reached with it (2.6.0, KILL_TREE) -----------------
+var h28 = _g_named(28, "parent", 0, 0);
+assert(h28 != 0, "agnos: an agent that starts a process of its own");
+var kid = 0;
+if (h28 != 0) {
+    var tk0 = daimon_now_ms();
+    while (kid == 0 && daimon_now_ms() - tk0 < 20000) {
+        kid = _g_child_of(agent_pid(h28));
+        if (kid == 0) { _g_wait(10); }
+    }
+    assert(kid != 0, "agnos: ... which runs");
+    agent_pause(h28);
+    assert_eq(_g_wait_state(kid, PROCLIST_STOPPED, 1, 5000), 1, "agnos: a pause stops it too");
+    agent_resume(h28);
+    assert_eq(_g_wait_state(kid, PROCLIST_STOPPED, 0, 5000), 1, "agnos: ... and a resume continues it");
+    agent_stop_begin(h28, "test");
+    assert_eq(_g_stop(h28, 20000), 1, "agnos: the agent, which ignores SIGTERM, is stopped");
+    assert_eq(_g_wait_state(kid, 0 - 1, 1, 5000), 1, "agnos: ... and what it started has ended with it");
+}
+
+# --- an agent waiting for a program in the foreground (execwait#37) -------------
+# agnos stops the agent and not the program, and says so with a result that is not 0.
+# Read as a failure, that left a stopped agent RUNNING, which no resume would continue.
+var h30 = _g_named(30, "waiter", 0, 0);
+assert(h30 != 0, "agnos: an agent that waits for a program it runs");
+if (h30 != 0) {
+    var errand = 0;
+    var te0 = daimon_now_ms();
+    while (errand == 0 && daimon_now_ms() - te0 < 20000) {
+        errand = _g_child_of(agent_pid(h30));
+        if (errand == 0) { _g_wait(10); }
+    }
+    assert(errand != 0, "agnos: ... which runs");
+    var p30_t, p30_v = agent_pause(h30);
+    assert_eq(is_ok(p30_t), 1, "agnos: it is paused");
+    assert_eq(agent_status(h30), AGENT_PAUSED, "agnos: ... PAUSED");
+    assert_eq(_g_wait_state(agent_pid(h30), PROCLIST_STOPPED, 1, 5000), 1, "agnos: ... and stopped");
+    var trail30 = chain_entries(daimon_audit_chain());
+    var last30 = vec_get(trail30, vec_len(trail30) - 1);
+    assert_eq(str_eq_cstr(entry_action(last30), "agent.pause.partial"), 1,
+      "agnos: ... and the audit says that something runs on");
+    # Signal 10 reaches both. The errand ends at it, and the stopped agent does not see that yet.
+    daimon_signal_tree(agent_pid(h30), 10);
+    assert_eq(_g_wait_state(errand, PROCLIST_ZOMBIE, 1, 20000), 1, "agnos: the program was not stopped: it ends");
+    assert_eq(_g_state(agent_pid(h30)), PROCLIST_STOPPED, "agnos: ... while the agent stays stopped");
+    var u30_t, u30_v = agent_resume(h30);
+    assert_eq(is_ok(u30_t), 1, "agnos: the agent is resumed");
+    assert_eq(_g_reap(h30, 20000), 1, "agnos: ... and goes on");
+    assert_eq(agent_exit_code(h30), 7, "agnos: ... with its program's result");
+}
+# A stop does reach such a program: SIGKILL, which neither can refuse, after the grace.
+var h32 = _g_named(32, "waiter", 0, 0);
+if (h32 != 0) {
+    var errand2 = 0;
+    var te2 = daimon_now_ms();
+    while (errand2 == 0 && daimon_now_ms() - te2 < 20000) {
+        errand2 = _g_child_of(agent_pid(h32));
+        if (errand2 == 0) { _g_wait(10); }
+    }
+    assert(errand2 != 0, "agnos: another agent waits for a program");
+    agent_pause(h32);
+    agent_stop_begin(h32, "test");
+    assert_eq(_g_stop(h32, 30000), 1, "agnos: ... paused, it is stopped all the same");
+    assert_eq(_g_wait_state(errand2, 0 - 1, 1, 5000), 1, "agnos: ... and its program with it");
+}
+# The audit does not say it of a pause that stopped everything.
+var partial = 0;
+var allv = chain_entries(daimon_audit_chain());
+var avi = 0;
+while (avi < vec_len(allv)) {
+    if (str_eq_cstr(entry_action(vec_get(allv, avi)), "agent.pause.partial") == 1) { partial = partial + 1; }
+    avi = avi + 1;
+}
+assert_eq(partial, 2, "agnos: the pauses that stopped everything are not in the audit as partial");
+# A signal that cannot be delivered changes nothing.
+var h31 = agent_handle_new(31, str_from("gone"));
+agent_set_pid(h31, 4242);
+agent_set_status(h31, AGENT_RUNNING);
+var p31_t, p31_v = agent_pause(h31);
+assert_eq(p31_v, AGENT_OP_SIGNAL, "agnos: a pause of a process that is not there fails");
+assert_eq(agent_status(h31), AGENT_RUNNING, "agnos: ... and the agent is not PAUSED");
 
 # --- daimon's own blocking stop waits without holding the CPU -------------------
-# agent_stop (a stop not served by the event loop) waited with sleep_ms, which on
-# agnos holds the CPU for the whole sleep: the agent never ran to see SIGTERM.
-# It waits with daimon_yield_ms now.
+# agent_stop (a stop not served by the event loop) waited with sleep_ms, which held
+# the CPU for the whole sleep on agnos 1.57.5: the agent never ran to see SIGTERM.
+# It waits with daimon_yield_ms.
 var h8 = agent_handle_new(8, str_from("blocking"));
 var r8_t, r8_v = agent_start(h8, 0, 0);
 assert_eq(is_ok(r8_t), 1, "agnos: a user agent starts for agent_stop");
@@ -303,7 +518,8 @@ assert_eq(agent_status(h8), AGENT_STOPPED, "agnos: agent_stop ends it (daimon_yi
 assert_eq(agent_exit_code(h8), 0, "agnos: ... with the agent's own exit code");
 
 # --- capacity: agnos's tables bound the running agents, not max_agents (2.4.1) --
-# agnos (1.57.5 to 1.57.14) has 16 process slots and 16 channels for the whole machine.
+# agnos has 16 channels for the whole machine, and 48 process slots since 1.58.0 (16
+# before). Each program's own table holds 32 descriptors.
 # Start user agents until one is refused; the refusal must leave nothing behind.
 # Stop them all; the same number must start again (every slot and channel came
 # back), and the next one must be refused again.
@@ -332,6 +548,13 @@ str_builder_add_int(cl, cap_code);
 str_builder_add_cstr(cl, "\n");
 _g_say(str_data(str_builder_build(cl)));
 assert(cap_n >= 8, "agnos: at least 8 agents run at once");
+var lost = 0;
+var ci2 = 0;
+while (ci2 < cap_n) {
+    if (agent_is_alive(vec_get(capv, ci2)) == 0) { lost = lost + 1; }
+    ci2 = ci2 + 1;
+}
+assert_eq(lost, 0, "agnos: every one of them is found in the process list, however long it is");
 assert_eq(cap_code, AGENT_OP_CAPACITY,
   "agnos: a start past the machine's tables is refused as capacity (no process slot, or no channel)");
 assert_eq(agent_status(cap_h), AGENT_PENDING, "agnos: ... and the refused agent stays PENDING (2.5.2)");
@@ -351,6 +574,39 @@ assert_eq(ipc_channel_count(), 0, "agnos: ... and every channel is closed");
 assert_eq(_g_restart(capv), cap_n, "agnos: the same number start again: every slot and channel came back");
 assert_eq(_g_start_code(cap_h), cap_code, "agnos: ... and the next start is refused again, the same way");
 assert_eq(_g_stop_all(capv, 30000), cap_n, "agnos: ... then they all stop");
+
+# With its output captured an agent takes a second of this process's 32 descriptors, so
+# fewer fit (2.6.0). The refusal must keep none of the four it had opened.
+agent_set_output_mode(AGENT_OUTPUT_CAPTURE);
+var capo = vec_new();
+var capo_ref: i64[1];
+store64(&capo_ref, 0);
+var capo_code = _g_fill(capo, 200, 40, &capo_ref);
+var capo_n = vec_len(capo);
+var col = str_builder_new();
+str_builder_add_cstr(col, "\nGUEST capacity with captured output: ");
+str_builder_add_int(col, capo_n);
+str_builder_add_cstr(col, " agents started; the next start refused with code ");
+str_builder_add_int(col, capo_code);
+str_builder_add_cstr(col, "\n");
+_g_say(str_data(str_builder_build(col)));
+assert(capo_n >= 8, "agnos: at least 8 agents run at once with their output captured");
+assert_eq(capo_code, AGENT_OP_CAPACITY, "agnos: ... and a start past that is refused as capacity");
+var csame = 0;
+var cr = 0;
+while (cr < 4) {
+    if (_g_start_code(load64(&capo_ref)) == capo_code) { csame = csame + 1; }
+    cr = cr + 1;
+}
+assert_eq(csame, 4, "agnos: ... four more refusals answer the same");
+assert_eq(_g_stop_all(capo, 30000), capo_n, "agnos: ... and they all stop");
+# A pipe is closed by the pass that finds its writers gone, so the last agents' are open
+# until the next one, and daimon's loop makes one every turn.
+ipc_poll_once(0);
+assert_eq(_g_open_outputs(), 0, "agnos: ... and the next pass has closed their pipes");
+assert_eq(_g_restart(capo), capo_n, "agnos: ... and the same number start again");
+assert_eq(_g_stop_all(capo, 30000), capo_n, "agnos: ... and stop");
+agent_set_output_mode(AGENT_OUTPUT_INHERIT);
 
 # --- no free channel: the start is refused as AGENT_OP_CAPACITY, and succeeds
 # --- once a channel is free (2.4.1) --------------------------------------------
@@ -387,6 +643,33 @@ assert_eq(_g_stop(h6, 20000), 1, "agnos: a stop of an agent that ignores SIGTERM
 assert_eq(agent_status(h6), AGENT_STOPPED, "agnos: ... with it STOPPED: the SIGKILL ended it");
 assert_eq(agent_pid(h6), 0, "agnos: ... reaped, its pid cleared");
 assert_eq(agent_exit_code(h6), 128 + SIGKILL, "agnos: ... its exit code 128 + SIGKILL (wait status 265 decoded)");
+
+# --- a connection: who is at the other end, and a write that is given up (2.6.0) --
+# Both ends are this process. The address is what serve's rate limit counts by.
+var c_t, lfd = tcp_socket();
+sock_bind(lfd, INADDR_LOOPBACK(), 8099);
+sock_listen(lfd, 4);
+var ccid = syscall(SYS_SOCK_CONNECT, 0x7F000001, 8099, 0);
+var a_t, afd = sock_accept(lfd);
+var tac = daimon_now_ms();
+while (is_err_result(a_t) == 1 && daimon_now_ms() - tac < 10000) {
+    _g_wait(10);
+    a_t, afd = sock_accept(lfd);
+}
+assert(ccid >= 0 && is_ok(a_t) == 1, "agnos: (a connection of this process to itself)");
+assert_eq(daimon_peer_ip(afd), 0x0100007F, "agnos: a local client is 127.0.0.1 (sock_peer#106)");
+assert_eq(daimon_peer_ip(1), 0, "agnos: what is no connection has no address");
+# Nobody reads the other end, and its ring is 2 KB.
+var wbuf = alloc(65536);
+memset(wbuf, 120, 65536);
+assert_eq(daimon_write_all(afd, wbuf, 100, daimon_now_ms() + 5000), 0, "agnos: a short answer goes at once");
+var tw = daimon_now_ms();
+assert_eq(daimon_write_all(afd, wbuf, 65536, tw + 700), 0 - 1, "agnos: an answer nobody reads is given up");
+var wms = daimon_now_ms() - tw;
+assert(wms >= 700 && wms < 4000, "agnos: ... at its deadline (sock_send_dl#109; about 8 s before)");
+sys_close(afd);
+sys_close(lfd);
+syscall(SYS_SOCK_CLOSE, ccid);
 
 # --- no executable for a type -------------------------------------------------
 agent_set_agents_dir("/none");

@@ -961,14 +961,13 @@ fn _s_vec_stage(g) {
     var recs = load64(g + FX_G_RECS);
     var vecs = load64(g + FX_G_VEC);
     var d = _fv_dims;
-    var q = _fv_q;
     var cnt = 0;
     var sum = 0;
     var sq = 0;
     var i = 0;
     while (i < n) {
         if ((load8(recs + i * FX_REC + FX_R_FLAGS) & FX_F_VEC) != 0) {
-            var c = _fv_dot(q, vecs + i * d, d);
+            var c = _fv_score(vecs + i * d);
             cnt = cnt + 1;
             sum = sum + c;
             sq = sq + c * c;
@@ -1016,7 +1015,9 @@ fn _fv_sum_n_for_question() {
         _fv_add_term(_s_terms[i], 1);
         i = i + 1;
     }
-    return _fv_finish(_fv_q);
+    if (_fv_finish(_fv_q) == 0) { return 0; }
+    _fv_question_ready();
+    return 1;
 }
 
 # Run filter `f`'s question: _s_total, the best `keep` in the heap, and the facets.

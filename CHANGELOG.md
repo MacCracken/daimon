@@ -4,6 +4,151 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [2.6.0] - 2026-12-24
+
+**On AGNOS, agents run under their limits, are paused and resumed, and have their output captured, as on Linux. All programs on an
+AGNOS machine together have 120 requests a minute, where they had 960. Comparing a question's meaning with every indexed file takes a
+tenth of the time it took, on the 41,200 files measured. And a request body with raw control bytes or invalid UTF-8 is refused.** cyrius 6.7.24
+(was 6.7.18). agnos's filing about the power source is closed and archived, and selah's about screen capture stays open.
+**2,278 tests** across 22 suites, **310 HTTP smoke checks** (10 new) and 10 fuzz harnesses, all green on Linux. On a real aarch64
+kernel: all 2,277 checks (one is for x86 alone) and the binary's 20-check smoke. The AGNOS guest test passes 190 checks on
+agnos 1.58.2 (125 + 65; it had 120). fmt, lint and vet are clean; x86_64, aarch64 and agnos build; `cyrius.lock` verifies 89 of 89.
+
+### Changed — answers a client may notice
+
+- ⚠ **A JSON string with a raw control byte (a newline or a tab included) or a byte that is not UTF-8 is refused**, at any depth:
+  400 for a request body, reply 3 on an agent's channel. So is a number no double holds, such as `1e400`. RFC 8259 never
+  allowed them, and bayan 1.11.2 stopped taking them. **What to do**: write a control character as an escape. Every JSON library
+  does; a shell script that pastes text between quotes does not (`jq -n --arg` will).
+- **What another server answers is held to that in one place.** `web_search` says it could not parse the search server's answer when
+  that has such a byte in it (SearXNG escapes its own). A result an MCP server returns is passed on as it came, and an MCP server's
+  error message is told whatever its JSON holds. A byte in the message that is not UTF-8 is shown as U+FFFD, where 2.5.6 sent it on
+  and the answer was not JSON.
+- **A `#` ends the host of a callback URL**, and what follows is not sent (sandhi 1.14). `http://127.0.0.1#@evil.test/` is 127.0.0.1, to
+  `serve --mcp-callback-host` and to the connection. 2.5.6 refused it under a list that names 127.0.0.1, and sent a fragment to the
+  server as part of the path.
+- **On AGNOS**:
+  - an agent's JSON says `"limits_enforced":true`, and a start whose limits the kernel refuses answers 500;
+  - `POST /v1/agents/{id}/pause` and `/resume` work, where they answered 501. The kernel does not stop a program the agent waits for in
+    the foreground (`execwait`#37): the agent is paused, that program runs on, and the audit chain gets `agent.pause.partial`;
+  - `serve --agent-output capture` works, where it exited 1;
+  - `GET /v1/files/index` says `"power":"mains"` on a machine that declares no battery (agnos 1.57.18 or later). One that may have a
+    battery still says `unknown`, and its walks run;
+  - ⚠ **the rate limit is 120 requests a minute for each address**, as on Linux, where it was 960 for every client together. By default
+    daimon listens on 127.0.0.1 only, and every program on the machine has that address, so **all of them together now have 120 a
+    minute**, an eighth of what they had, and one can still use up the others' share. Programs that poll daimon should ask less often.
+    With `--listen`, clients on other machines each have their own 120;
+  - an answer a client does not take is given up after 10 s, as on Linux, not 30;
+  - an agent holds no descriptor of daimon's but its channel;
+  - `agent.limits.unenforced` is no longer written to the audit chain.
+
+### Added
+
+- **Limits on AGNOS**: `spawn_limits`#107, armed for each spawn. Memory counts in steps of 2 MB there. An agent past its CPU limit ends
+  with exit code 152.
+- **A stop, pause or resume on AGNOS reaches what the agent started**, too (`KILL_TREE`), but not a process whose own parent has
+  gone, and a pause not a program that is waited for in the foreground. So `contained` stays `false` there.
+- **Captured output on AGNOS**, stdout and stderr, in the same 32 KiB as on Linux. The pipe holds 4080 bytes, so an agent that prints
+  faster than daimon reads waits for it.
+- **More agents at once on AGNOS**: 16, where agnos 1.57.17 has room for 12. agnos 1.58.0 has 48 process slots, and the 16 channels are the
+  limit now. With `--agent-output capture` it is 13 (12 on 1.57.17): each agent then takes two of daimon's own 32 descriptors. daimon read only the
+  first 16 processes of the list. It reads up to 128.
+
+### Performance
+
+`BENCHMARKS.md`, 2.6.0: 2.5.6 on cyrius 6.7.18 against 2.6.0 on 6.7.24, 7 alternating runs of each on a busy machine.
+- **What meaning adds to a question** over 41,200 files of 100 dimensions (`files_vector_stage_41k_100d`): 19.2 → 1.69 ms. The question is
+  compared with each file by the compiler's `iv_dp8`, sixteen bytes at a time. The scores are the same ones, and
+  `tests/files_vectors.tcyr` compares them. A processor without SSE4.1 is asked for once, and gets the old loop, which takes
+  12.5 ms from the new compiler.
+- **Every other row** ran code that hardly changed, from the new compiler and libraries. None of the 40 is slower by over 10%, and most are 25 to
+  60% faster: reading a request body (`http_body_read3`) 4.49 → 2.74 µs, a full bus queue 28.4 → 14.7 µs.
+- **The binaries are smaller**: x86_64 2,691,048 → 1,190,792 bytes, aarch64 5,819,992 → 4,303,720, agnos 2,599,528 → 1,169,064.
+
+### Fixed
+
+- **daimon starts on an x86 processor without an invariant TSC.** 2.5.6 ended at its first log line there (`sakshi: clock_init:
+  invariant TSC absent`, exit 1). agnoshi reported it. sakshi 2.7.1 goes on. Checked
+  under `qemu-x86_64 -cpu max`: 2.5.6 exits, and 2.6.0 serves.
+- **Every request kept 40 bytes of the heap**, which is never given back: two buffers for the client's address, taken before the rate
+  limit is looked at. They are on the stack now.
+- **AGNOS answers are written whole.** They went 512 bytes at a time, 1 ms apart, because a larger write to a client on the same
+  machine could stop it. agnos 1.57.7 closed that. With QEMU held to 30% of a CPU the guest test passes with whole answers.
+- **The release workflow and CI ran the installer as `curl … | sh`**, where a failed download runs nothing and passes. They download it
+  first now.
+- **The aarch64 build's result was `tee`'s**, in both workflows, so a build that failed was not seen as one. CI's check of the file then
+  found "aarch64" in its name, and a release would have gone out without its aarch64 binary and said nothing. Both read the
+  build's own result now, and CI looks at what the file is.
+- **`tests/smoke.sh` waits for the servers it starts** before it calls them through daimon. A first `python3` that took over a second to
+  start failed two checks.
+
+### Fixed before shipping
+
+- **One old row would have turned every tool pin off.** Through 2.5.6 a tool could be registered under a name that is not UTF-8, and its
+  pin was stored as it came. The stricter parser refuses that row, and a store with a row that cannot be read is refused
+  whole, so every tool would have been trusted anew. Such a row is checked, left out and reported now
+  (`mcp.pin.store.left_out`), and the others load. No request can use such a name any more. (PS-1)
+- **A saved search with such bytes** would have vanished from the list. It is read with them spelled `%xx`, which asks the same. (PS-2)
+- **An MCP server's error would have lost its words** when its JSON holds a raw tab, a raw newline or a byte that is not UTF-8. The stricter
+  parser refused the answer, and the caller read `upstream MCP error`. (PS-5)
+- **A pause on AGNOS would have answered 500 for an agent that waits for a program in the foreground**, and left the agent stopped while
+  daimon called it running, so that no resume would continue it. (AG-16)
+
+### Changed — toolchain and dependency pins
+
+| dep | was | now |
+|---|---|---|
+| cyrius | 6.7.18 | **6.7.24** |
+| bote | 3.8.15 | **3.9.0** |
+| t-ron | 2.2.5 | **2.2.6** |
+| nein | 1.9.3 | **1.9.4** |
+| libro | 2.11.3 | **2.15.0** |
+| majra | 2.13.0 | **2.13.1** |
+| samay | 1.5.1 | **1.5.2** |
+| ai-hwaccel | 2.5.6 | **2.5.7** |
+| sakshi / sigil / bayan | 2.5.10 / 3.13.15 / 1.11.1 | **2.7.1 / 3.14.9 / 1.11.7** |
+| agnos (guest test) | 1.57.17 | **1.58.2** |
+
+sakshi, sigil and bayan are the versions cyrius 6.7.24 carries. ⚠ **ai-hwaccel is not at its latest, 2.6.0**: that has a private function,
+`_hex_digit`, of the name of one of patra's. ai-hwaccel's reads a hex digit and patra's writes one, both are in one scope, and the
+last definition wins for both. It can move once either is renamed. libro's longer retention periods change nothing here:
+`libro_retention` is still refused.
+
+### Tests
+
+- **The AGNOS guest test**: a mapper stopped by its memory limit and a burner by its CPU limit, a pause and a resume read from
+  the process list, an agent paused while it waits for a program in the foreground, a child ended with its agent, an agent counting its
+  descriptors, 10,000 bytes of output captured, how many agents fit with and without that, the power source, no connection of another
+  process readable, and a 429 after 120 requests.
+- **`tests/files_vectors.tcyr`** (203 → 222): the instruction against the loop at every length from 8 to 130 and at four longer ones, on rows of all 1, all
+  255, both in turn and mixed values; which processors have it; and the answer without it.
+- **`tests/mcp_pin.tcyr`** (237 → 284), **`tests/files.tcyr`** (303 → 322), **`tests/http.tcyr`** (117 → 121): the stricter parser, and what it makes
+  of an older daimon's stores.
+- **`tests/mcp.tcyr`** (106 → 108): what follows a `#` in a callback URL. ⚠ One expected value was turned round:
+  `http://127.0.0.1#@evil.test/` is allowed where the list names 127.0.0.1, and was refused. A host ends at a `#` (RFC 3986 §3.2), and the
+  added checks ask sandhi's parser, which the connection uses, for the host it reads there.
+- **`tests/agent.tcyr`** (212 → 216): a pause or a resume of a process that is not there is an error and changes no status.
+- **`tests/syscall_portability.tcyr`** (46 → 57): a client's address read over a real connection, a hundred times, keeping nothing of the heap, and
+  what each answer of agnos's tree signal means.
+- **`fuzz/json_strings.fcyr`** (16,000 → 26,000 cases): bytes that are not UTF-8 refuse a body and no others do, by a check of the harness's own, and
+  a line an older daimon wrote comes back with the bytes it had.
+- **`tests/smoke.sh`** (300 → 310): a raw tab and a byte that is not UTF-8 are 400, an MCP server's error with either is told, and the
+  121st request of a minute is refused to one address and not to another.
+
+### Security
+
+`docs/audit/2026-12-24-agnos-adoption-and-parser-audit.md`: the pin store against the stricter parser, what agnos closed, and what is left. The
+last open findings of the AGNOS platform audit are closed. AG-1 (a connection belongs to its process) and AG-8 (connections from the
+network are accepted: 100 of 100, where 8 of 20 were) were measured. VULN-007 was looked at again, as every `2.x.0` asks, and
+its gates are all still closed.
+
+### Documentation
+
+- ADR-007 and ADR-010 say what AGNOS does now, as do the API guide, the overview, `SECURITY.md` and `CLAUDE.md`.
+- **The roadmap**: the adoption of agnos 1.57.7, the vector pass and the request-body cost are done and gone from it. Caller identity
+  is 2.7.x, where 2.6.x stood. What daimon still wants from agnos is a list of four.
+- selah's filing says what it waits for.
+
 ## [2.5.6] - 2026-11-08
 
 **A question answered by meaning, from a table of word vectors, on every target, with nothing called.** crab's filing is closed and

@@ -2,7 +2,7 @@
 # (PID 1) execs. It runs the agent test (/bin/guest) to its end, then the real
 # daimon (/bin/daimon serve) and the HTTP client that drives it (/bin/client),
 # each started with spawn_path#43, and waits with pause#14, never sleep_ms#41,
-# which would hold the CPU from the processes it waits for.
+# which through agnos 1.57.6 held the CPU from the processes it waited for.
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/syscalls.cyr"
@@ -60,14 +60,14 @@ fn _l_report(name, code) {
     _l_put(name);
     _l_put(" exited ");
     fmt_int(code);
-    if (code == 0 - 2) { _l_put(" (still running after 120 s)"); }
+    if (code == 0 - 2) { _l_put(" (still running after 240 s)"); }
     _l_put("\n");
     return 0;
 }
 
 var g = _l_run("/bin/guest");
-if (g >= 0) { _l_report("guest", _l_wait_exit(g, 120000)); }
-var _l_cmd: u8[160];
+if (g >= 0) { _l_report("guest", _l_wait_exit(g, 240000)); }
+var _l_cmd: u8[256];
 fn _l_join(a, b) {
     var n = strlen(a);
     memcpy(&_l_cmd, a, n);
@@ -75,7 +75,7 @@ fn _l_join(a, b) {
     return &_l_cmd;
 }
 # 2.5.6: past SPAWN_LINE_MAX (127 bytes) the line form answers -6, so this one goes as
-# an argv, which holds 1024.
+# an argv, which holds 1024 bytes and 16 arguments. (Its data directory is the default.)
 var _l_blob: u8[320];
 fn _l_run_argv(line) {
     var n = strlen(line);
@@ -94,10 +94,10 @@ fn _l_run_argv(line) {
     _l_put("\n");
     return pid;
 }
-var d = _l_run_argv(_l_join("/bin/daimon serve --agents-dir /agents --data-dir /d --index-root /agents ",
-    "--index-content --index-max 4096 --index-vectors /d/v --tron-policy /d/p"));
+var d = _l_run_argv(_l_join("/bin/daimon serve --agents-dir /agents --index-root /agents ",
+    "--index-content --index-max 4096 --index-vectors /d/v --tron-policy /d/p --agent-output capture"));
 _l_wait_ms(1500);
 var c = _l_run("/bin/client");
-if (c >= 0) { _l_report("client", _l_wait_exit(c, 120000)); }
+if (c >= 0) { _l_report("client", _l_wait_exit(c, 240000)); }
 _l_put("LAUNCHER DONE\n");
 while (1 == 1) { sys_pause(); }

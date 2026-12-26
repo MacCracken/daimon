@@ -46,7 +46,7 @@ fn mcp_libro_init(reg) {
 # libro_export then had no entries. Whoever can reach the API could erase the
 # record of what they did with it. It stays registered, so the manifest still
 # lists it, and answers nein's refusal, audited `libro.retention.deny`, until
-# daimon has caller identity (roadmap 2.6.x). The other four libro tools read.
+# daimon has caller identity (roadmap 2.7.x). The other four libro tools read.
 #
 # Flipping `_libro_retention_enabled` to 1 re-opens it; it is there for an
 # operator on a trusted single-tenant host to choose, as `_nein_admin_enabled`.

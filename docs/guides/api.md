@@ -35,7 +35,11 @@ Since 2.3.2 a body is **one JSON object**, read with a full JSON parser. It gets
 - is not JSON (for example form-encoded), has trailing content, or is not an object;
 - repeats a key, in any object at any depth (at the top level since 2.3.2, nested ones since 2.5.1,
   which bayan 1.11.1 refuses). Parsers disagree on which one wins, so daimon accepts neither;
-- has a number with a leading zero, such as `01` (2.5.1, bayan 1.11.1; RFC 8259 §6);
+- has a number with a leading zero, such as `01` (2.5.1, bayan 1.11.1; RFC 8259 §6), or one no double
+  holds, such as `1e400` (2.6.0);
+- has a raw control byte (below 0x20, a newline or a tab included) or a byte that is not UTF-8 inside a string
+  (2.6.0; RFC 8259 §7 and §8.1). Write a control character as an escape (`\n`, `\u0001`). `JSON.stringify`,
+  Python's `json` and `jq` always do. Through 2.5.6 both were taken;
 - has U+0000 in a top-level string.
 
 Values:
@@ -97,7 +101,7 @@ GET /v1/agents/1
 # Start — runs the agent's process (2.3.0)
 POST /v1/agents/1/start
 → {"id":1,"name":"my-agent","type":"User","status":2,"pid":4242,"exit_code":null,"limits_enforced":true,"contained":true}
-→ 409 not Pending/Stopped/Failed · 422 no executable for its type (on AGNOS also: a name with a space)
+→ 409 not Pending/Stopped/Failed · 422 no executable for its type (on AGNOS also: a command line over 1024 bytes)
 
 # Stop — SIGTERM, up to 5 s to exit, then SIGKILL; always 200, once the agent is gone
 POST /v1/agents/1/stop
@@ -175,36 +179,40 @@ daimon warns once at startup, and audits `agent.cgroup.unavailable`.
   them daimon's own.
 
 **On AGNOS** (2.4.0, [ADR-007](../adr/007-daimon-on-agnos.md)) the same routes use the agnos
-kernel's primitives. Some things differ until agnos closes the gaps filed with it
-(`docs/development/issues/2026-09-23-*.md` in the agnos repo):
-- **Room**: the machine has 16 process slots and 16 channels. Measured in daimon's guest test,
-  12 agents run at once. A start with no free channel, process slot or memory answers **503** ("no
-  room for another agent"), and the agent stays as it was (2.4.1; a full process table since
-  2.5.2, which agnos 1.57.6 reports). A start that cannot load the executable answers **500**.
+kernel's primitives, and need agnos 1.57.7 or later. What differs from Linux:
+- **Room**: the machine has 16 channels, and 48 process slots since agnos 1.58.0 (16 before). Measured in
+  daimon's guest test, 16 agents run at once on 1.58.2 (13 with `--agent-output capture`, which takes a second of
+  daimon's own 32 descriptors for each), and 12 on 1.57.17. A start with no free channel,
+  process slot or memory answers **503** ("no room for another agent"), and the agent stays as it was
+  (2.4.1; a full process table since 2.5.2, which agnos 1.57.6 reports). A start that cannot load the
+  executable answers **500**.
 - **Start**: `spawn_path` runs `<exe> --agent-id <id> --agent-name <name>` with each argument
   passed as it is (2.5.2), so a name may hold spaces. The arguments may take 1024 bytes in all; a
   longer name answers **422**. Through 2.5.1 they were one line split on spaces, at most 127 bytes.
   The environment is daimon's (filtered by `--agent-env`), at most 16 entries and 1024 bytes, plus
   `AGNOS_IPC_FD` naming the channel's fd, which the kernel chooses.
-- **No limits**: agnos has none, so the agent runs without its quota. Its JSON says
-  `"limits_enforced":false`, and each start is audited `agent.limits.unenforced`.
+- **Limits** (2.6.0): the same memory and CPU limits, `"limits_enforced":true`, and a start whose limits the
+  kernel refuses answers 500. Memory counts in steps of 2 MB, and a limit is rounded down to one. An agent
+  past its CPU limit ends with exit code 152 (SIGXCPU). Through 2.5.6 an agent ran without limits there.
 - **Stop**: SIGTERM, which the agent sees on a signalfd, then SIGKILL after the grace period, as on
-  Linux. Since agnos 1.57.7 the SIGKILL ends an agent that ignores SIGTERM: status 5 (Stopped), exit
-  code 137. Through 1.57.6 it stayed at status 4 (Stopping). Pause and resume answer **501**.
-- **No captured output**: `serve --agent-output capture` exits 1, because an agnos child inherits
-  daimon's whole fd table.
+  Linux. The SIGKILL ends an agent that ignores SIGTERM: status 5 (Stopped), exit code 137.
+- **Pause and resume** (2.6.0; 501 through 2.5.6), and a stop, reach the agent and everything it started, for as
+  long as each process's own parent is alive. A process whose parent is gone is out of reach, so the agent
+  is never `"contained":true` there. The kernel does not stop a program the agent waits for in the foreground
+  (`execwait`): a pause then answers 200 with status 3, the agent stands still, and that program runs on until it
+  ends. The audit chain gets `agent.pause.partial`. A stop ends both.
+- **Captured output** (2.6.0; refused through 2.5.6): `serve --agent-output capture`, as on Linux. The pipe holds
+  4080 bytes, so an agent that prints faster than daimon reads waits for it.
 - **The listener** is on 127.0.0.1, loopback only, as on Linux (2.4.4). That needs agnos 1.57.7 or
   later: an older kernel refuses it, and daimon says `cannot listen on 127.0.0.1:8090` and exits 1.
-  `--listen 0.0.0.0` listens on every address. Through 2.4.3 the listener took the NIC's address.
+  `--listen 0.0.0.0` listens on every address.
 - **5 connections at once**, not 128. The kernel has 8 TCP slots for the whole machine: the
   listener takes one, and daimon's own calls to other servers need theirs.
-- **The rate limit is shared.** agnos gives no peer address, so every client draws on one bucket of
-  960 requests a minute (120 for each of 8 connections).
-- **Answers are written 512 bytes at a time, 1 ms apart** (2.4.1; 512 bytes and the 1 ms since
-  2.4.3, where it had been 1 KB and one yield). A TCP receive ring on agnos is 2 KB, and the
-  kernel holds the CPU while a send waits for room, so a write a local client has no room for stops
-  the machine. A client that reads keeps up. One that stops reading mid-answer can still stop it, and
-  so, rarely, can one on a very slow machine. An answer goes at 512 KB/s at most.
+
+The rate limit counts each source address there too since 2.6.0. Through 2.5.6 all clients shared one bucket of 960 a
+minute. On the default listener every client is 127.0.0.1, so all local programs together now have 120 (see
+[Rate Limiting](#rate-limiting)). An answer is one write with the same 10 s bound (512 bytes at a time, 1 ms apart,
+before).
 
 **Browsers may not control agents.** start / stop / pause / resume / DELETE answer **403** to any
 request carrying an `Origin` header. A web page can send a cross-origin `text/plain` POST with no
@@ -228,11 +236,11 @@ request body as its params.
 | tools | what they do |
 |---|---|
 | `libro_query`, `libro_verify`, `libro_export`, `libro_proof` | daimon's audit chain (libro's tools, through bote): search it, verify its hash links, export it, prove an entry's inclusion |
-| `libro_retention` | libro's retention policy, which archives entries off the chain. **Refused** until callers are authenticated (2.5.1; roadmap 2.6.x): `"access denied: tool gated by host policy"`, audited `libro.retention.deny`. Any local caller could empty the audit chain with it |
-| `web_fetch`, `web_search` | bote's web tools: a page's readable text (`{url}`, http or https only), and results from the SearXNG instance at `BOTE_SEARXNG_URL` (`{query, count?}`). Unset, `web_search` says so |
+| `libro_retention` | libro's retention policy, which archives entries off the chain. **Refused** until callers are authenticated (2.5.1; roadmap 2.7.x): `"access denied: tool gated by host policy"`, audited `libro.retention.deny`. Any local caller could empty the audit chain with it |
+| `web_fetch`, `web_search` | bote's web tools: a page's readable text (`{url}`, http or https only), and results from the SearXNG instance at `BOTE_SEARXNG_URL` (`{query, count?}`). Unset, `web_search` says so, as it does of an answer that is not strict JSON (a raw control byte in a string, 2.6.0) |
 | `nein_validate` | nein's offline check of a rule (`{protocol, port, source?, table?, chain?}`); touches nothing outside daimon. Since nein 1.9.1 (daimon 2.5.3) a `table` or `chain` nft cannot read, a keyword such as `fwd` or a name starting with a digit, answers `invalid 'table' name` / `invalid 'chain' name` |
-| `nein_status`, `nein_list`, `nein_diff` | nein's tools that read the live firewall: they run `nft` as root and return the ruleset. **Refused** until callers are authenticated (2.5.2; roadmap 2.6.x), audited `nein.gate.deny`. 2.1.8 – 2.5.1 answered them to any caller |
-| `nein_allow`, `nein_deny` | nein's tools that change the live firewall. **Refused** until callers are authenticated (roadmap 2.6.x): `"access denied: tool gated by host policy"`, audited `nein.gate.deny` |
+| `nein_status`, `nein_list`, `nein_diff` | nein's tools that read the live firewall: they run `nft` as root and return the ruleset. **Refused** until callers are authenticated (2.5.2; roadmap 2.7.x), audited `nein.gate.deny`. 2.1.8 – 2.5.1 answered them to any caller |
+| `nein_allow`, `nein_deny` | nein's tools that change the live firewall. **Refused** until callers are authenticated (roadmap 2.7.x): `"access denied: tool gated by host policy"`, audited `nein.gate.deny` |
 
 Every builtin answers with an MCP tool result, built by bote or nein and passed through as it is.
 A libro tool's success carries its JSON twice, as the text of one content block and as
@@ -258,7 +266,7 @@ POST /v1/mcp/tools
 {"name":"scan","description":"port scanner","callback_url":"http://localhost:9000",
  "inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}}
 → 201 {"ok":true,"pin_state":"pinned"} · 400 no name or callback_url, or not http(s) · 409 a builtin's name
-# Registering a name again replaces what is served, whoever registered it first (roadmap 2.6.x). It does
+# Registering a name again replaces what is served, whoever registered it first (roadmap 2.7.x). It does
 # not move the pin: {"ok":true,"pin_state":"changed"}, audited mcp.tool.changed.
 
 # Call a tool: MCP tools/call params
@@ -310,7 +318,7 @@ Two things move a pin: a new binary, for a builtin (audited `mcp.pin.builtin.mov
 
 ```
 POST /v1/mcp/tools/{name}/accept
-→ 403 until callers are identified (roadmap 2.6.x), audited mcp.pin.accept.deny
+→ 403 until callers are identified (roadmap 2.7.x), audited mcp.pin.accept.deny
 → with `serve --mcp-pin-accept`: {"ok":true,"pin_state":"pinned"} · 404 · 409 a builtin, or no pin
 ```
 
@@ -368,11 +376,13 @@ that has not finished within 60 s is answered 504 (2.3.4; on AGNOS since 2.4.1).
 that sends nothing for 30 s is taken to have closed (502). Through 2.4.1 that was about a second
 whenever the guest was busy (2.4.2). A JSON-RPC error from the server answers 200 with
 `"isError":true`, a `"type":"text"` block (`text/plain` through 2.5.5, which MCP does not define) and its `code`.
+The block holds the server's message. A byte in it that is not UTF-8 is shown as U+FFFD (2.6.0).
 
 ⛔ **Where daimon may forward** is the operator's to say. `serve --mcp-callback-host HOST` (repeatable) allows those hosts
 and no others, checked at registration and again at each forward, with the parser the forward itself uses. With none, any
 http or https host is allowed, as it always has been: that includes loopback and private addresses, and a caller can point
 a registration at them. List your servers if that matters here. A name on the list is that name, and implies no address.
+The host ends at the first `/`, `?` or `#`, and a fragment is not sent (2.6.0).
 
 ### Resources and prompts (2.1.0)
 
@@ -418,7 +428,7 @@ An index of the files under the operator's roots, with each file's tags and rati
 over them. A file's identity is its absolute path.
 
 ⛔ **It is off unless the operator names a root**, with `serve --index-root DIR` (repeatable, 16 at most).
-The API has no caller authentication until roadmap 2.6.x, so anything local can read what the index
+The API has no caller authentication until roadmap 2.7.x, so anything local can read what the index
 holds, as the user daimon runs as: the names, sizes and times of the files under a root, and which
 are identical. Name only what every local process may see. Every route here refuses a request
 carrying `Origin`, reads included (403).
@@ -449,7 +459,7 @@ search can rank by meaning, and `vectors_files` how many files have a vector: on
 | `none` | daimon holds no index. No root is configured, so every route below but this one answers 409 |
 | `building` | none is ready yet, and one is coming |
 | `catching_up` | one is served, and a newer one is coming |
-| `paused` | a job is waiting for mains power (`power` says `battery`). Linux only: on AGNOS `power` is `unknown`, and a walk runs |
+| `paused` | a job is waiting for mains power (`power` says `battery`). Linux only so far: AGNOS says `mains` for a machine that declares no battery (2.6.0, agnos 1.57.18), and `unknown` for one that may have one, whose walks run |
 | `fresh` | one is served, and nothing is running |
 
 `truncated` means a walk ran out of room (`serve --index-max N`, default 262,144 records, 65,536 on
@@ -727,7 +737,7 @@ capacity at once, so the next schedule can use it. `status` for complete accepts
 `failed` or `Completed` / `Failed`.
 
 Anyone who can reach the API can report any task. Only browsers are refused (the Origin rule, as for
-agents), and executor identity waits for authentication (roadmap 2.6.x).
+agents), and executor identity waits for authentication (roadmap 2.7.x).
 
 ## Metrics
 
@@ -767,9 +777,9 @@ See [agent-ipc.md](agent-ipc.md).
 | 422 | Unprocessable Entity — validation failure |
 | 429 | Too Many Requests — rate limit (120/min per IP), or an agent's message queue is full |
 | 500 | Internal Server Error — e.g. an agent's rlimits could not be applied, or its executable could not be run |
-| 501 | Not Implemented — chunked Transfer-Encoding; pause and resume on AGNOS |
+| 501 | Not Implemented — chunked Transfer-Encoding |
 | 502 | Bad Gateway — an MCP endpoint could not be reached or answered wrongly |
-| 503 | Service Unavailable — on AGNOS: no free channel for another agent, or 4 calls to other servers still running |
+| 503 | Service Unavailable — on AGNOS: no free channel, process slot or memory for another agent, or 4 calls to other servers still running |
 | 504 | Gateway Timeout — an MCP call, `web_fetch` or `web_search` did not finish within 60 s |
 
 A handler's error answers `{"error":"message","code":NNN}`. Four answers are shorter:
@@ -781,12 +791,17 @@ A handler's error answers `{"error":"message","code":NNN}`. Four answers are sho
 ## Rate Limiting
 
 120 requests a minute from each source IP, counted in a fixed 60 s window that starts with its first
-request. Past that, 429. A client whose address daimon cannot learn draws on one shared bucket of 960
-a minute. That is every client on AGNOS, which gives no peer address.
+request. Past that, 429.
+
+⚠ **Programs on the same machine share one limit.** They all come from 127.0.0.1, so one that asks often uses up the
+others' requests too. Poll a few times a minute, and treat a 429 as "ask again within a minute".
+
+A client whose address daimon cannot learn, because its connection is already gone, draws on one shared bucket of
+960 a minute. (Through 2.5.6 that was every client on AGNOS.)
 
 ## Security
 
-- There is **no authentication** (roadmap 2.6.x). The defaults limit who can reach the API. It binds
+- There is **no authentication** (roadmap 2.7.x). The defaults limit who can reach the API. It binds
   127.0.0.1, answers only to loopback host names while it does, and refuses state changes from
   other sites on every route. Agent and task control refuse any browser-originated request.
 - All user-controlled strings in responses are JSON-escaped.
@@ -794,4 +809,5 @@ a minute. That is every client on AGNOS, which gives no peer address.
 - Maximum request size: 64 KB.
 - An agent's executable is chosen by daimon from its type, never by a request. See Agents.
 - Request bodies are parsed strictly (see Request bodies). Every string field is decoded, and a
-  body with a duplicate key (at any depth since 2.5.1) or U+0000 in a top-level string is refused.
+  body with a duplicate key (at any depth since 2.5.1), U+0000 in a top-level string, or a raw control
+  byte or invalid UTF-8 in any string (2.6.0) is refused.

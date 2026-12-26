@@ -20,7 +20,7 @@ Rust. AGNOS is its primary target; it also runs on Linux, x86_64 and aarch64.
 - **MCP host.** daimon hosts 13 built-in tools: libro's five audit-chain tools, `web_fetch` and
   `web_search`, and nein's six firewall tools. nein's tools that change the firewall or read its live
   state (2.5.2), and `libro_retention`, which archives audit entries (2.5.1), are refused until
-  callers are authenticated (roadmap 2.6.x); `nein_validate` checks a rule offline. External MCP servers register tools, resources
+  callers are authenticated (roadmap 2.7.x); `nein_validate` checks a rule offline. External MCP servers register tools, resources
   and prompts, and daimon forwards calls to them.
 - **Tool definition pins** (2.5.4). daimon keeps a digest of the first definition it saw under each
   tool name, across restarts, and a registration cannot move it. A definition that changes is served
@@ -45,7 +45,7 @@ Rust. AGNOS is its primary target; it also runs on Linux, x86_64 and aarch64.
   [sakshi](https://github.com/MacCracken/sakshi) spans.
 
 The federation, screen-capture and per-agent memory modules came with the port and have their own
-tests, but no route reaches them yet. The memory store waits for agent identity (roadmap 2.6.x).
+tests, but no route reaches them yet. The memory store waits for agent identity (roadmap 2.7.x).
 
 daimon runs as one thread with its own event loop ([ADR-006](docs/adr/006-own-event-loop.md)). A
 slow client holds only its own connection, and a call that waits on another server runs in a child
@@ -54,13 +54,13 @@ process.
 **On AGNOS** (2.4.0) daimon starts, stops and hears its agents with the kernel's own primitives,
 and (2.4.1) runs its calls to other servers in a child, as on Linux. It needs agnos 1.57.7 or later
 (2.4.4), where its listener is loopback only, as on Linux, and a stop ends an agent that ignores
-SIGTERM. agnos 1.57.6 and 1.57.7 closed every gap daimon filed; resource limits, pause and resume,
-and captured output still wait on daimon's side. See [ADR-007](docs/adr/007-daimon-on-agnos.md) and
-the [AGNOS audit](docs/audit/2026-09-23-agnos-platform-audit.md).
+SIGTERM. Since 2.6.0 agents run under their limits there too, are paused and resumed, and have their output
+captured. See [ADR-007](docs/adr/007-daimon-on-agnos.md) and the
+[AGNOS audit](docs/audit/2026-09-23-agnos-platform-audit.md).
 
 ## Security
 
-The API has **no authentication** until roadmap 2.6.x. To limit who can reach it, it:
+The API has **no authentication** until roadmap 2.7.x. To limit who can reach it, it:
 - binds 127.0.0.1 unless `serve --listen` says otherwise;
 - while it listens on loopback, answers only requests that name a loopback host;
 - refuses a state change sent from another site's page;
@@ -73,7 +73,7 @@ See [SECURITY.md](SECURITY.md) and the audit reports in [docs/audit/](docs/audit
 
 ## Building
 
-Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.7.18, the pin in `cyrius.cyml`.
+Requires [Cyrius](https://github.com/MacCracken/cyrius) 6.7.24, the pin in `cyrius.cyml`.
 
 ```bash
 cyrius deps                             # vendor the stdlib subset and the git deps into lib/ (gitignored)
@@ -95,16 +95,16 @@ Each tagged release publishes:
 
 ```bash
 sh tests/test.sh                    # every suite, the HTTP smoke and the fuzz harnesses
-cyrius test tests                   # every suite in tests/: 2172 checks, 22 files
-cyrius fuzz                         # 7 property-based harnesses, 176,349 generated cases
-cyrius bench tests/daimon.bcyr      # 28 benchmarks, one only where agents can be contained (+2 in tests/rag_ingest.bcyr)
-sh tests/smoke.sh                   # the linked binary over HTTP, 300 checks: libro, tracing, regressions,
+cyrius test tests                   # every suite in tests/: 2278 checks, 22 files
+cyrius fuzz                         # 10 property-based harnesses, 295,349 generated cases
+cyrius bench tests/daimon.bcyr      # 39 benchmarks, one only where agents can be contained (+2 in tests/rag_ingest.bcyr)
+sh tests/smoke.sh                   # the linked binary over HTTP, 310 checks: libro, tracing, regressions,
                                     # the agent lifecycle, the bind address, task start/complete,
                                     # request-string decoding, agent channels and messages,
                                     # the event loop, hosts and origins, captured output,
                                     # detached MCP calls, connection slots, agent containment
 sh tests/agnos/run.sh --release     # on AGNOS: boots the released agnos kernel under QEMU and runs
-                                    # daimon's agent lifecycle, channels and API there (92 checks).
+                                    # daimon's agent lifecycle, channels and API there (190 checks).
                                     # Without --release: ../agnos's build
 sh tests/aarch64/run.sh             # every suite, then a smoke of the binary, in an aarch64 VM
 ```
@@ -124,22 +124,22 @@ found.
 
 ## Status
 
-At 2.5.5, `src/` is 15,151 lines in 34 modules. The port (0.7.0) turned 9,724 lines of Rust into
+At 2.6.0, `src/` is 16,469 lines in 34 modules. The port (0.7.0) turned 9,724 lines of Rust into
 4,141 of Cyrius. The binaries are statically linked:
 
 | target | bytes |
 |---|---:|
-| x86_64 | 2,636,472 |
-| aarch64 | 5,749,088 |
-| agnos | 2,549,096 |
+| x86_64 | 1,190,792 |
+| aarch64 | 4,303,720 |
+| agnos | 1,169,064 |
 
-Since cyrius 6.7.18 (daimon 2.5.1) the x86_64 and agnos builds remove unreachable code, about 2 MB
-of it; until then it was NOPed in place (CHANGELOG 1.2.4). The aarch64 build still NOPs it, which is
+Since cyrius 6.7.18 (daimon 2.5.1) the x86_64 and agnos builds remove unreachable code, 2.3 MB
+of it now; until then it was NOPed in place (CHANGELOG 1.2.4). The aarch64 build still NOPs it, which is
 why it is the largest. The 181 KB this line once gave was the v1.0.1 port-era build (cyrius
 4.2.0, BENCHMARKS.md).
 
 Next on the [roadmap](docs/development/roadmap.md): agent identity and MCP caller authentication
-(2.6.x), then per-agent arena isolation (3.0.0).
+(2.7.x), then per-agent arena isolation (3.0.0).
 
 ## License
 

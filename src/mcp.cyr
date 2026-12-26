@@ -315,8 +315,9 @@ fn mcp_callback_host_add(h) {
 # parser, the one the forward uses, and never worked out here: the known way to get
 # past a list like this is a checker and a client that read one URL differently
 # (CVE-2025-68458, CVE-2026-25960). The first version of this function took what
-# follows the last @ as the host. sandhi has no userinfo, so it would have passed
+# follows the last @ as the host. sandhi had no userinfo, so it would have passed
 # `http://evil.test:80@127.0.0.1/` as 127.0.0.1 and then connected to evil.test:80.
+# (sandhi refuses that URL since 1.14.)
 # Compared as written: a name on the list is that name, and implies no address.
 fn _mcp_callback_host_ok(url) {
     var n = str_len(url);

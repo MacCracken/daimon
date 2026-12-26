@@ -44,8 +44,10 @@ jobs:
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Downloaded first, then run: a failed download piped into sh ran nothing and passed.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain
@@ -173,8 +175,10 @@ jobs:
             echo "::warning::cycc_aarch64 not shipped with this Cyrius toolchain — skipping"
             exit 0
           fi
+          set -o pipefail   # the build's result, not tee's
           if cyrius build --aarch64 src/main.cyr build/daimon-aarch64 2>&1 | tee /tmp/aarch64.log; then
-            file build/daimon-aarch64 | grep -q "aarch64" || {
+            # -b: without it the file's own name says aarch64.
+            file -b build/daimon-aarch64 | grep -q "aarch64" || {
               echo "ERROR: daimon-aarch64 is not aarch64 ELF"; exit 1; }
             # 2.1.6 guard. A daimon `var SYS_FOO = <x86 number>` OVERRIDES the
             # arch-aware stdlib peer for the whole translation unit — including
@@ -209,12 +213,8 @@ jobs:
         # gate, not best-effort like the aarch64 lane. It first built at 2.1.7;
         # before that the build had never succeeded.
         #
-        # One `undefined function` warning is expected: sys_dup2, called by
-        # nein's vendored bundle (`_child_redirect`, lib/nein-mcp.cyr), which
-        # daimon never reaches on agnos. (daimon's own agent child is Linux-only
-        # code, left out of the agnos build.) The build must still link: cycc
-        # refuses to emit a binary with a REACHABLE undefined function, which is
-        # the real check here.
+        # The build must link: cycc refuses to emit a binary with a REACHABLE
+        # undefined function, which is the real check here.
         #
         # 2.4.0: the AGNOS guest test's programs must build too. The agnos-guest
         # job below boots them (2.4.1).
@@ -299,7 +299,7 @@ jobs:
         # RUN — only tests/test.sh ran them, locally. Each one now drives the
         # real src/ module with a fixed-seed generator (fuzz/rng.cyr), so a
         # failure is reproducible, and exits with the number of the property
-        # that broke. ~160,000 generated cases, well under a minute.
+        # that broke. 295,349 generated cases at 2.6.0, well under a minute.
         run: |
           rc=0
           out=$(cyrius fuzz 2>&1) || rc=$?
@@ -308,7 +308,7 @@ jobs:
 
   agnos-guest:
     # 2.4.1. daimon's AGNOS guest test on every push. tests/agnos/run.sh --release
-    # downloads agnos 1.57.17 (1.57.14 until 2.5.4) and gnoboot 0.9.0 from their GitHub releases, refuses
+    # downloads agnos 1.58.2 (1.57.17 until 2.6.0) and gnoboot 0.9.0 from their GitHub releases, refuses
     # them unless they match the SHA-256 pinned in the script, boots them under
     # QEMU (TCG; no KVM needed), and runs daimon's agent lifecycle (guest.cyr) and
     # the real daimon binary over HTTP (http_client.cyr) inside the guest. Until
@@ -326,8 +326,10 @@ jobs:
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Downloaded first, then run: a failed download piped into sh ran nothing and passed.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies
@@ -360,9 +362,9 @@ jobs:
     # only, so fifteen had never run on aarch64 in CI. The "Syscall portability
     # under qemu-aarch64" step above cannot check RLIMIT_AS: user-mode QEMU passes
     # prlimit64's RLIMIT_AS through as a no-op and runs a thread of its own, so six
-    # agent checks fail there (206 of 212, measured). Under the real kernel all
-    # 1087 checks pass, the containment checks on the contained path (the VM hands
-    # the suites a cgroup of their own).
+    # agent checks fail there. Under the real kernel every check passes, the
+    # containment checks on the contained path (the VM hands the suites a cgroup of
+    # their own).
     name: aarch64 VM test
     runs-on: ubuntu-latest
     steps:
@@ -374,8 +376,10 @@ jobs:
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Downloaded first, then run: a failed download piped into sh ran nothing and passed.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies

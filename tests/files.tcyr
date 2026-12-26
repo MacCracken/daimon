@@ -292,8 +292,8 @@ sys_symlink("/nowhere", in_root("dangling"));
 # ⛔ A FIFO: an open or a read of this would hold the loop for good.
 assert_eq(sys_mknodat(0 - 100, in_root("fifo"), 0x1000 | 420, 0), 0, "(the fixture FIFO is made)");
 # A name that is no text: valid on Linux, and impossible to put in JSON.
-var badname = alloc(64);
 var bn = strlen(ROOT);
+var badname = alloc(bn + 6);               # "/", the byte, "bad" and its zero
 memcpy(badname, ROOT, bn);
 store8(badname + bn, 47);
 store8(badname + bn + 1, 0xFF);
@@ -487,7 +487,7 @@ tag(E, "wip");
 files_smart_json();
 var sj2 = answer_json();
 assert_eq(jint(folder(bayan_json_v_obj_get_by_cstr(sj2, "folders"), "Untagged"), "files"), before_tags - 1,
-    "a kept count does not outlive what it read");
+  "a kept count does not outlive what it read");
 assert_eq(files_smart_save("Text", "ext=txt"), 1, "a query is saved");
 assert_eq(files_count(files_smart_filter("Text")), 5, "and holds what it says");
 assert_eq(files_smart_save("Later", "tag=not-yet"), 1, "it can name a tag that does not exist");
@@ -504,7 +504,7 @@ assert_eq(files_smart_filter("Later"), 0, "and is gone");
 assert_eq(files_smart_save("Raw only", "ext=cr2"), 1, "(saved again)");
 assert_eq(files_smart_delete("Raw only"), 1, "deleting a redefined one");
 assert_streq(load64(_fx_smart_find("Raw only") + 8), "ext=arw,cr2,cr3,dng,nef,orf,raf,rw2",
-    "puts the shipped query back");
+  "puts the shipped query back");
 assert_eq(files_smart_save("Raw only", "ext=cr2"), 1, "(saved again, to outlive a restart)");
 assert_eq(files_smart_name_ok(str_from("a/b")), 0, "a name rides a URL path, so no slash");
 assert_eq(files_smart_name_ok(str_from("")), 0, "an empty name");
@@ -671,6 +671,26 @@ run_job();
 assert_streq(files_state_name(), "fresh", "and ends");
 _fx_power_files = vec_new();
 
+# agnos has no such file: its kernel answers one word, from which a state is read.
+test_group("the power source of agnos");
+assert_eq(_fx_power_word(0x1101), 1, "no battery declared: on mains");
+assert_eq(_fx_power_word(1), 1, "with no flag");
+assert_eq(_fx_power_word(0x702), 2, "⛔ on battery");
+assert_eq(_fx_power_word(0x700), 0, "a battery that may be there: it cannot say");
+assert_eq(_fx_power_word(0xF00), 0, "nor beside an adapter");
+assert_eq(_fx_power_word(0x2000), 0, "nor from a table it could not read");
+assert_eq(_fx_power_word(0x103), 0, "⛔ a state that is not in its contract is not taken for one");
+assert_eq(_fx_power_word(0 - 1), 0, "⛔ a kernel without the call, all bits set, is not on battery");
+assert_eq(_fx_power_word(0x1101 - 0x10000), 0, "nor any answer below 0");
+_fx_power_set(2);
+assert_eq(_fx_paused, 1, "on battery a walk waits");
+_fx_power_set(0);
+assert_eq(_fx_paused, 0, "⛔ where the kernel cannot say it runs");
+files_status_json();
+assert(holds(answer(), "\"power\":\"unknown\"") == 1, "and that is what is said");
+_fx_power_set(1);
+assert_eq(_fx_paused, 0, "on mains it runs");
+
 # --- the rewalk clock -----------------------------------------------------
 test_group("an hour on");
 assert(_fx_next_at > clock_epoch_secs(), "the next walk is in the future");
@@ -721,6 +741,27 @@ bad_line("{\"p\":\"/a\",\"r\":9,\"t\":[]}\n", "a rating out of range");
 bad_line("{\"p\":\"/a\",\"r\":1,\"t\":[1]}\n", "a tag that is no string");
 bad_line("{\"p\":\"/a\",\"r\":1,\"t\":[\" x\"]}\n", "a tag that is not one");
 bad_line("{\"s\":\"x\",\"q\":5}\n", "a saved query that is no string");
+bad_line("{\"p\":\"/caf\xE9\",\"r\":1,\"t\":[]}\n", "a path that is not UTF-8");
+
+# Through 2.5.6 a saved query could hold bytes that are not UTF-8, and the parser has
+# refused such a line since. The folder is still there, asking for what it asked.
+test_group("a query saved with bytes that are not UTF-8");
+var oldq = "{\"s\":\"Old\",\"q\":\"tag=a%20b&q=caf\xE9+\xC3\xA9t\xC3\"}\n";
+var oldb = alloc(jn0 + 256);
+memcpy(oldb, nowtext, jn0);
+memcpy(oldb + jn0, oldq, strlen(oldq));
+file_write_atomic(META, oldb, jn0 + strlen(oldq));
+open_at(ROOT);
+assert_eq(_fx_meta_skipped, 0, "⛔ no line is skipped");
+var oldf = _fx_smart_find("Old");
+assert(oldf != 0, "⛔ the folder is there");
+if (oldf != 0) {
+    assert_streq(load64(oldf + 8), "tag=a%20b&q=caf%e9+\xC3\xA9t%c3",
+      "its query is text: only those bytes are spelled out");
+    assert_streq(load64(load64(oldf + 24) + FX_Q_TEXT), "caf\xE9 \xC3\xA9t\xC3", "⛔ and it asks for the bytes it had");
+}
+run_job();
+file_write_atomic(META, nowtext, jn0);
 
 # --- a damaged index: rebuilt, because it is derived ----------------------
 test_group("a damaged index");

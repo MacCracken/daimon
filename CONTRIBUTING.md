@@ -6,7 +6,7 @@ to get involved.
 ## Getting Started
 
 1. Fork the repository and clone your fork
-2. Install [Cyrius](https://github.com/MacCracken/cyrius) 6.7.18, the pin in `cyrius.cyml` (`[package].cyrius`)
+2. Install [Cyrius](https://github.com/MacCracken/cyrius) 6.7.24, the pin in `cyrius.cyml` (`[package].cyrius`)
 3. Build and run `sh tests/test.sh` (below) to verify your environment
 
 ## Development Workflow
@@ -36,8 +36,8 @@ under a real kernel.
 A change to an agnos arm (`#ifdef CYRIUS_TARGET_AGNOS`) is tested on agnos:
 `tests/agnos/run.sh` boots the kernel under QEMU and runs `tests/agnos/guest.cyr` and the real
 daimon, driven over HTTP by `tests/agnos/http_client.cyr`. On agnos, wait with `daimon_yield_ms`,
-never `sleep_ms`, which holds the CPU. Read the clock with `daimon_now_ms`, and write through
-`daimon_write_all`, which sends 512 bytes at a time, 1 ms apart (2.4.1, 2.4.3; ADR-007).
+never `sleep_ms`, which held the CPU before agnos 1.57.7. Read the clock with `daimon_now_ms`, and write
+through `daimon_write_all`, which bounds a whole answer (ADR-007).
 
 `lib/` is gitignored. `cyrius deps` fills it with the stdlib subset from the pin and each git
 dependency at its tag, then rewrites `cyrius.lock` from what `lib/` holds. CI verifies the committed

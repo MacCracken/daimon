@@ -15,7 +15,7 @@ Findings are numbered AG-1 onward. Severity is for daimon on agnos; each finding
 
 ---
 
-### AG-1: Any process can read, write or close any TCP connection (HIGH) — agnos filing, daimon cannot mitigate
+### AG-1: Any process can read, write or close any TCP connection (HIGH) — fixed in agnos 1.57.7; measured in 2.6.0
 
 `sock_send`#48, `sock_recv`#49 and `sock_close`#50 take a connection id (0–7, one table per machine)
 and check only its range. Nothing records who owns a connection. An agent daimon starts on agnos can
@@ -42,7 +42,7 @@ requests that do not name a loopback host, which stops browsers and DNS rebindin
 network client that sends `Host: 127.0.0.1`. Today inbound SYNs are dropped (AG-8), so the API is not
 reachable from the network at all. That changes when AG-8 is fixed.
 
-### AG-3: Agents run without memory or CPU limits (MEDIUM) — agnos filing; operator ruling
+### AG-3: Agents run without memory or CPU limits (MEDIUM) — fixed in agnos 1.57.7; agents run under them since daimon 2.6.0
 
 There is no rlimit equivalent on agnos: `grep -ci rlimit` over the kernel finds 0. VULN-010's
 guarantee (a start whose limits fail is refused) cannot hold there.
@@ -60,7 +60,7 @@ of the 16-entry process table.
 audits `agent.stop.pending`. The agent stays *Stopping*, and a later reap collects it if it ever
 exits. Pause and resume answer 501.
 
-### AG-5: Every agent inherits every descriptor daimon holds (MEDIUM) — agnos filing; capture refused
+### AG-5: Every agent inherits every descriptor daimon holds (MEDIUM) — fixed in agnos 1.57.7; clean descriptors and capture since daimon 2.6.0
 
 `spawn_path` copies the parent's whole fd table into the child, and there is no close-on-exec. This is
 VULN-013's class. Channel fds are safe, because an inherited channel is inert by construction
@@ -75,20 +75,20 @@ VULN-013's class. Channel fds are safe, because an inherited channel is inert by
   every file it opens is opened and closed within one call (`src/` checked: no file descriptor is kept
   across calls).
 
-### AG-6: A failed `spawn_path` leaves the channel endowment armed (LOW) — agnos filing; daimon closes the channel
+### AG-6: A failed `spawn_path` leaves the channel endowment armed (LOW) — fixed in agnos 1.57.6; daimon closes the channel
 
 `CH_ENDOW` is a per-CPU one-shot that `#43`'s failure path does not clear. Left armed, it would place
 daimon's endpoint into whatever that CPU spawns next.
 **daimon**: on a failed spawn it closes both ends of the channel. `chan_place_into_child` then refuses
 the closed endpoint.
 
-### AG-7: `sleep_ms` holds the CPU (LOW, availability) — agnos filing; daimon yields
+### AG-7: `sleep_ms` holds the CPU (LOW, availability) — fixed in agnos 1.57.7; daimon yields
 
 `sleep_ms`#41 disables preemption for the whole sleep. Measured in the guest: waiting with it, the
 agents a stop was waiting for did not run until the stop gave up.
 **daimon**: every wait of its own is `daimon_yield_ms` (`pause`#14 until the deadline).
 
-### AG-8: Inbound connections are mostly never accepted (HIGH, availability) — agnos filing
+### AG-8: Inbound connections are mostly never accepted (HIGH, availability) — fixed in agnos 1.57.7; measured in 2.6.0
 
 The passive open refuses a SYN in interrupt context (`net_tcp.cyr:768`), and the RX ring is drained in
 interrupt context by the timer tick and the NIC MSI. Measured:
@@ -101,7 +101,7 @@ interrupt context by the timer tick and the NIC MSI. Measured:
 **daimon**: nothing to do in ring 3. Its own loop polls, and yields between passes so its agents can
 run. Clients on the same box reach it through the loopback queue.
 
-### AG-9: The receive path never reports EOF after the peer's FIN (LOW) — agnos filing
+### AG-9: The receive path never reports EOF after the peer's FIN (LOW) — fixed in agnos 1.57.7
 
 **Filed**: `2026-09-23-sock-recv-never-reports-eof-after-peer-fin.md`.
 **daimon**: its server does not depend on EOF. It reads a request to its own framing and closes after
@@ -165,7 +165,7 @@ through the child's pipe. Residuals, each on an agnos filing:
   connections;
 - a child's connect to a host that does not answer holds the CPU for up to ~8 s (AG-14).
 
-### AG-14: A send over 2 KB to a local process stops the machine (HIGH, availability) — agnos filing; daimon mitigates (2.4.1)
+### AG-14: A send over 2 KB to a local process stops the machine (HIGH, availability) — fixed in agnos 1.57.7; one write per answer since daimon 2.6.0
 
 A TCP connection's receive ring on agnos is 2048 bytes. `sock_send`#48 holds the CPU while it waits
 for each chunk's ACK, and sends 1-byte probes into a zero window, each waiting up to ~8 s. The
@@ -285,8 +285,34 @@ AG-11, AG-14; AG-1 and AG-8 not re-measured) are on the roadmap.
   `argc 5`), an argument blob over 1024 bytes is refused, and the start past the process table is
   refused as capacity with the agent still PENDING.
 
+## What 2.6.0 changed in daimon itself
+
+agnos has closed every finding above, and daimon's interims for them are gone but one that costs nothing: it still waits
+with `pause`#14 (AG-7). The guest test runs agnos 1.58.2.
+
+- **AG-3: limits.** `spawn_limits`#107 is armed before each spawn, and a start whose limits are refused does not
+  happen (VULN-010's guarantee, on agnos too). The guest test starts an agent that maps memory until it is refused,
+  and one that burns its CPU second and ends by SIGXCPU. `agent.limits.unenforced` is gone.
+- **AG-4's other half: pause and resume**, by signals 19 and 18, read back from `proclist`#99. A stop reaches what the
+  agent started (`KILL_TREE`), except a process whose own parent has gone. A pause does not stop a program the agent
+  waits for in the foreground (AG-16, in [2.6.0's audit](2026-12-24-agnos-adoption-and-parser-audit.md)).
+- **AG-5: descriptors.** An agent is spawned with `SPAWN_F_CLEANFD`: the guest test's agent counts what it holds while
+  daimon has other channels and pipes open, and finds stdio and its channel. So `--agent-output capture` works.
+- **AG-6:** a start that fails after arming clears every arm itself, whatever the kernel does.
+- **AG-14: one write per answer**, bounded by `sock_send_dl`#109 (agnos 1.57.13). With QEMU held to 30% of a CPU, the
+  condition the hold was caught in, the guest test passes with whole answers.
+- **AG-1, measured:** a process that asks for daimon's listener and for another process's connection by number is
+  refused on receive and on close (`tests/agnos/http_client.cyr`). A send was not tried.
+- **AG-8, measured** from the host against daimon listening on every address in the guest: 60 of 60 connections one
+  after the other and 40 of 40 five at a time were answered, where 8 of 20 had been.
+- **The rate limit is per address** (VULN-009): `sock_peer`#106 names the peer. The 121st request in a minute from one
+  address was answered 429. Every program on the machine is 127.0.0.1, so they share one bucket.
+
 ## Verification
 
+- 2.6.0: the guest test passes its 190 checks on agnos 1.58.2, also with QEMU held to 30% of a CPU. On 1.57.17 it passes
+  189: the power source is `unknown` there. 12 agents run at once on that kernel, and 16 on 1.58.2. With their output
+  captured it is 12 and 13.
 - 2.4.4: the guest test passes its 92 checks on agnos 1.57.14 (gnoboot 0.7.2), with the client
   dialing 127.0.0.1.
 

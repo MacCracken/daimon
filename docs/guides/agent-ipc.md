@@ -40,9 +40,11 @@ channel.
 
 A body is refused (reply 3) if it is not JSON, has content after the object, is not an object, has a
 `target` that is missing, empty, longer than 256 bytes or not a string, or has an unknown `type`.
-The same two rules as HTTP request bodies also apply (see the [API guide](api.md#request-bodies)):
-- no top-level key may appear twice;
-- no top-level string may contain U+0000.
+The same rules as HTTP request bodies also apply (see the [API guide](api.md#request-bodies)). Among them:
+- no key may appear twice in one object;
+- no top-level string may contain U+0000;
+- no string may hold a raw control byte or a byte that is not UTF-8 (2.6.0). An agent that puts a line of
+  program output or a file name into `payload` must escape it, as a JSON library does.
 
 ## Replies
 
@@ -109,7 +111,7 @@ POST /v1/agents/7/messages
 → 201 {"id":13} · 404 no such agent · 429 its queue (or the bus) is full
 ```
 
-Both refuse browsers, like agent control. The API has no authentication until 2.6.x, so any
+Both refuse browsers, like agent control. The API has no authentication until 2.7.x, so any
 client that can reach it can read any agent's queue. A message's memory is freed when it is taken,
 or when its agent is deleted (VULN-018).
 

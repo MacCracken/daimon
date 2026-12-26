@@ -4,17 +4,19 @@
 >
 > **Severity legend**: **P0** blocking (security / correctness — must-fix before ship) · **P1** high (must-have for the current arc) · **P2** medium (schedule when capacity opens) · **P3 / Low** nice-to-have, no urgency. Upstream-blocker items quote the upstream tracker's own severity.
 
-**Where daimon stands** — `2.5.6`, cyrius 6.7.18, every dependency at its latest release (bote 3.8.15,
-nein 1.9.3). It builds for x86_64, aarch64 and AGNOS, and CI runs the suites, the HTTP smoke and the
+**Where daimon stands** — `2.6.0`, cyrius 6.7.24, with bote 3.9.0, t-ron 2.2.6 and nein 1.9.4. ai-hwaccel is
+held at 2.5.7, because its next release has a private function (`_hex_digit`) whose name patra also uses for the opposite
+job. Move it once either is renamed.
+It builds for x86_64, aarch64 and AGNOS, and CI runs the suites, the HTTP smoke and the
 fuzz harnesses on Linux, every suite and the binary's smoke on a real aarch64 kernel, and the AGNOS
-guest test on agnos 1.57.17.
+guest test on agnos 1.58.2.
 - Agents are registered, started under their limits, stopped, paused, resumed and deleted through
-  the API, each in a cgroup of its own where daimon can make one. They talk to daimon on a channel.
+  the API, on AGNOS too, each in a cgroup of its own where daimon can make one. They talk to daimon on a channel.
 - Scheduled tasks are placed by samay, started and completed through the API.
 - daimon runs one thread and its own event loop. A call that waits on another server runs in a child.
 - The API binds 127.0.0.1 unless `--listen` says otherwise, refuses other sites' pages, and has no
   caller authentication. Everything that changes the firewall, reads its live state, or archives
-  the audit chain is refused until it does (2.6.x).
+  the audit chain is refused until it does (2.7.x).
 - Each MCP tool's first definition is pinned across restarts, and a change is marked and audited.
 - With `--index-root`, daimon holds an index of the files there, with tags, ratings and smart folders, and
   answers a question in words with ranked files (names, and content with `--index-content`), and by
@@ -27,43 +29,33 @@ allocate. There is no `state.md`; `VERSION` and the CHANGELOG say what is curren
 
 ## Start here
 
-In this order. The first three need nothing from anyone and none of them blocks another; the fourth is the large one.
+In this order. The first needs nothing from anyone; the second is the large one.
 
-1. **Move the cyrius pin from 6.7.18 to 6.7.24, and make the vector pass use the `iv_dp8` kernel.** It cuts what search
-   by meaning adds to a question from about 9 ms to about 1 ms at 41,200 files, all of it time the loop serves nobody
-   else. Written out under [The vector pass](#the-vector-pass-eight-to-eleven-times-faster).
-   - The pin move comes first, as a change of its own. Three tags move with it, because `cyrius deps` keeps the
-     toolchain's own copy: `sakshi`, `sigil` and `bayan` go to the versions 6.7.24 bundles (2.7.1, 3.14.9 and 1.11.7).
-     Then `rm -rf lib cyrius.lock && cyrius deps`, and run everything before touching the loop. cyrius 6.8.0 came out
-     on 2026-12-21, after this was measured: if you take it instead, read those three versions from its own bundles.
-2. **Read the power source on AGNOS**, which agnos 1.57.18 now answers. Written out under
-   [The power source on AGNOS](#the-power-source-on-agnos). It uses the same pin move.
-3. **Say what each tool may do**: the standard MCP hints on the thirteen builtins. Written out under
+1. **Say what each tool may do**: the standard MCP hints on the thirteen builtins. Written out under
    [Tool hints, and a label for outside text](#tool-hints-and-a-label-for-outside-text), first half.
-4. **Caller identity (2.6.x)**, the release the gated tools, the memory API, task reporting and screen capture wait
+2. **Caller identity (2.7.x)**, the release the gated tools, the memory API, task reporting and screen capture wait
    on. First step: an ADR that says what a caller shows, who issues it, and what each route asks for. Start from the
    consumer tokens of 2.5.5 (`mcp_consumer_of` in `src/mcp_pin.cyr`, ADR 009's addendum), which name a caller on one
    route today.
 
 ## The releases ahead
 
-Each line is a release train, not a single release. One bite at a time, suite green at every step. The first three
-items of "Start here" are small and can ship in whichever train is open.
+Each line is a release train, not a single release. One bite at a time, suite green at every step. The first
+item of "Start here" is small and can ship in whichever train is open.
 
 | release | theme | severity | why this order |
 |---|---|---|---|
-| **2.6.x** | **Caller identity and MCP authentication** | P1 | Every gated tool, the memory API and task reporting wait on it, and 3.0.0 needs it to know what a tenant is. |
-| **2.7.x** | **Adopting agnos 1.57.7** — limits, pause and resume, captured output, one write per answer | P2 | agnos closed every gap daimon filed; daimon still runs its interims. Independent of 2.6.x. |
+| **2.7.x** | **Caller identity and MCP authentication** | P1 | Every gated tool, the memory API and task reporting wait on it, and 3.0.0 needs it to know what a tenant is. |
 | **2.8.x** | **Serving hardening** — what 2.5.6 left | P2 | Bounded, measurable items; none blocks another. |
-| **2.9.x** | **Modules without a route** — federation, screen capture, the memory API; and the `/v1/rag` routes | P3 | The memory API and screen capture need 2.6.x. |
-| **3.0.0** | **Per-agent arena isolation** (VULN-007's open half) | P0 when any gate below opens | Changes the allocation model under every agent. Needs 2.6.x. |
+| **2.9.x** | **Modules without a route** — federation, screen capture, the memory API; and the `/v1/rag` routes | P3 | The memory API and screen capture need 2.7.x. |
+| **3.0.0** | **Per-agent arena isolation** (VULN-007's open half) | P0 when any gate below opens | Changes the allocation model under every agent. Needs 2.7.x. |
 
 ⚠ The 3.0.0 line is where the security gates open, not where they are first considered. Each `2.x.0`
 cut re-evaluates the P0 below.
 
 ---
 
-## 2.6.x · P1 — Caller identity and MCP authentication
+## 2.7.x · P1 — Caller identity and MCP authentication
 
 `POST /v1/mcp/call` and every other route have **no caller authentication**: a request is answered
 for whoever can reach the port. What exists stops browsers, not a local process:
@@ -139,43 +131,6 @@ have been refused, then audit, then refuse.
   ([paper](https://arxiv.org/abs/2505.23643),
   [as shipped](https://learn.microsoft.com/en-us/agent-framework/agents/security)).
 
-## 2.7.x · P2 — Adopting agnos 1.57.7
-
-agnos 1.57.6 and 1.57.7 closed all twelve filings daimon made (`docs/development/issues/archived/
-2026-09-23-*.md` in the agnos repo). daimon has taken the loopback listener, a stop that ends the
-agent, the wait status (2.4.4), argv as separate arguments and the spawn failure's reason (2.5.2).
-Still to adopt, each verified in the guest test:
-
-| agnos filing | daimon today | to do |
-|---|---|---|
-| `no-per-process-resource-limits` | agents run without limits, audited `agent.limits.unenforced` | arm `spawn_limits`#107 (pages, ms) before the spawn; `limits_enforced:true`; refuse a start whose arm fails; a CPU-burning fixture to see SIGXCPU (wait status 280) |
-| `parent-cannot-end-stop-or-continue-a-child` | pause / resume answer 501 | signals 19 / 18; the guest test reads `PROCLIST_STOPPED`; reach an agent's descendants |
-| `child-inherits-every-fd-and-spawn-arms-leak` | `--agent-output capture` refused at startup | `SPAWN_F_CLEANFD` with the redirect armed; capture stdout and stderr |
-| `sock-send-and-connect-hold-the-cpu` (P1 for daimon) | answers written 512 bytes at a time, 1 ms apart | measure a whole-answer write on the pinned kernel under a CPU quota; one write per answer if it holds |
-| `tcp-server-cannot-be-loopback-only` | loopback-only listener (2.4.4), one rate-limit bucket for every client | per-client rate limiting, if agnos gives a peer address |
-| `no-way-to-read-the-power-source` (filed 2026-11-06; agnos 1.57.18 answers it for a machine on mains) | `power` is `unknown`, and a file walk runs on battery | ready: see below |
-| a digest through a swapped directory (2.5.4 audit R-3; closed on Linux in 2.5.6) | agnos has only `O_NOFOLLOW`, so a directory swapped for a link after the walk can have a file outside a root read | an `openat2` peer in agnos |
-| `inbound-tcp-syn-dropped-by-isr-drain`, `socket-ids-have-no-owner` | nothing in daimon | re-measure accept from the host; close audit AG-1 and AG-8 |
-
-Nothing to change in daimon for `sleep-ms-holds-the-cpu`, `sock-recv-never-reports-eof-after-peer-fin`
-and `tsc-calibration-refused-stops-the-us-clock` (`daimon_now_ms` stays for older kernels).
-
-### The power source on AGNOS
-
-A file walk pauses on battery, and on AGNOS daimon has never been able to ask. agnos 1.57.18 has `power_source`#114.
-It answers *mains* or *cannot say*. A code for *battery* is reserved and never returned, so this makes a desktop or
-QEMU read `mains`; a laptop still reads `unknown` and keeps walking. It does not yet stop a walk on battery.
-
-- Add an AGNOS branch to `_fx_power_find` and `_fx_power_poll` in `src/files.cyr`. `_fx_power_poll` returns early when
-  it has no battery files, so its branch must come before that test. A negative answer means an older kernel:
-  `unknown`.
-- cyrius names the call `sys_power_source` from 6.7.22, so move the pin first and write no raw number.
-- The guest test boots agnos 1.57.17. Move it to 1.57.18 or later: the version and its hash in `tests/agnos/run.sh`
-  (`AGNOS_RELEASE`), and the comment in `.github/workflows/ci.yml`.
-- Done when the guest test reads `"power":"mains"` from `GET /v1/files/index` on that kernel, and `unknown` on
-  1.57.17. Then close `docs/development/issues/2026-11-08-agnos-power-source-arm-for-fx-power-find.md`, and file the
-  battery half with agnos.
-
 ## 2.8.x · P2 — Serving hardening
 
 - [ ] **An answer that does not hold the loop at all** (2.5.6's lead). Since 2.5.6 an answer a client will not take is
@@ -184,42 +139,28 @@ QEMU read `mains`; a laptop still reads `unknown` and keeps walking. It does not
 - [ ] **Which callback hosts are allowed by default** (bote's consumer audit, Medium). `serve --mcp-callback-host` (2.5.6)
   lets an operator say. With none, any http(s) host is allowed, loopback and private addresses included, and daimon
   relays what it answers. Local MCP servers on loopback are the main use, so a default that refuses them breaks working
-  setups: decide it with caller identity (2.6.x), when who may register is known.
-- [ ] **The vector pass on the loop at the largest sizes** (2.5.6). It is linear in files times dimensions, and every
-  question pays for it. The fix is a faster dot product, next section, not deferring or slicing.
-- [ ] **The request-body parse cost** (2.5.1). bayan 1.11's bounds-checked parser made
-  `http_body_read3` 47% slower (1.30 → 1.91 µs). Upstream's; re-measure at each bayan move.
+  setups: decide it with caller identity (2.7.x), when who may register is known.
 
-### The vector pass, eight to eleven times faster
+### Waiting for agnos
 
-`_s_vec_stage` in `src/files_search.cyr` calls `_fv_dot` (`src/files_vectors.cyr`) once per file, a scalar loop over
-the row's bytes. cyrius has a compiler builtin for exactly this, with no module to add: `iv_dp8(a, b, n)` answers the
-sum of unsigned bytes times signed bytes.
-
-| files × dimensions | `_fv_dot` | `iv_dp8` |
-|---|---|---|
-| 41,200 × 100 | 11.1–13.0 ms | 1.0–1.1 ms |
-| 262,144 × 100 | 56–85 ms | 6.3–7.3 ms |
-
-Measured 2026-12-22 on a Ryzen 7 5800H, best of 15, on a scratch copy of the loop, with the machine busy (load 12 to
-18). The scores were equal.
-
-- **No format change.** Rows are stored as value + 128, which is the unsigned operand. Convert only the question's
-  vector to signed bytes, once; compute 128 × the sum of its values, once; a file's score is
-  `iv_dp8(row, question, n)` minus that.
-- **The pin must be 6.7.19 or later.** Before it, `iv_dp8` on x86 could clamp partial sums and give a wrong score, and
-  a length that is not a multiple of 16, as 100 is not, was rounded up.
-- **Keep the scalar loop.** `iv_dp8` needs SSE4.1 on x86, and a processor without it would fault. The loop is the
-  fallback there, and the answer the test compares with. The library has no public test for SSE4.1: read CPUID once at
-  start (leaf 1, ECX bit 19), as `lib/cpuid.cyr` does for its own bits.
-- Done when the `files_vector_stage_41k_100d` bench row (8.62 ms in `BENCHMARKS.md`) is under 2 ms, with the old loop
-  timed in the same session, and `tests/files_vectors.tcyr` shows equal scores for every row of its table, rows of all
-  1 and all 255 included.
-- Tried before: four scalar forms, 26.4 → 9.2 → 7.7 → 6.8 ms (`BENCHMARKS.md`, "Choosing the dot product").
+What daimon had to do without on AGNOS it has since 2.6.0 ([ADR-007](../adr/007-daimon-on-agnos.md)'s last addendum). Four
+differences from Linux wait for the kernel:
+- **A file read through a swapped directory** (2.5.4 audit R-3; closed on Linux in 2.5.6). agnos has only
+  `O_NOFOLLOW`, which covers a path's last part, so a directory swapped for a link after the walk can have a file
+  outside a root read. It needs an `openat2` peer there. Done when `_fx_open_read` in `src/files.cyr` uses it and the
+  guest test swaps a directory and is refused.
+- **A walk on battery.** `power_source`#114 answers *mains* or *cannot say*, and reserves a code for *battery* that it
+  does not return yet. daimon pauses on that code already, so nothing is left to do here but to see it happen.
+- **What an agent leaves behind.** `kill`#16's `KILL_TREE` follows parents, and a process whose own parent is gone has
+  none, so a stop does not reach it and an agent is never `"contained":true`. It needs a group a process cannot leave,
+  as a cgroup is on Linux ([ADR-008](../adr/008-agent-containment-cgroup.md)).
+- **Pausing what an agent waits for.** agnos does not stop a program its parent waits for in the foreground
+  (`execwait`#37), so it runs on while the agent is paused, and daimon audits `agent.pause.partial`. Done when such a
+  program can be stopped with its parent, and the guest test's paused agent has nothing running.
 
 ## 2.9.x · P3 — Modules without a route
 
-- [ ] The agent memory API, once 2.6.x can tie a caller to an agent.
+- [ ] The agent memory API, once 2.7.x can tie a caller to an agent.
 - [ ] **Screen capture. Waits for aethersafha to answer a capture request, and for caller identity.** selah's capture
   client asks for `POST /v1/screen/capture` and `GET /v1/screen/monitors`, and is tested only against a mock; its
   request and answer shapes are in `docs/development/issues/2026-11-14-selah-screen-capture-routes.md` (a region under
@@ -228,7 +169,7 @@ Measured 2026-12-22 on a Ryzen 7 5800H, best of 15, on a scratch copy of the loo
   - A route alone would have nothing to answer with. `src/screen.cyr` holds permissions, rate limits and recording
     sessions, not pixels and no list of monitors. The pixels are in aethersafha (`src/screen_capture.cyr`, which works
     on a framebuffer inside its own process), and its roadmap has agent capture requests as future work.
-  - Nor can it ship before 2.6.x: no route grants a capture permission, and without caller identity any local process
+  - Nor can it ship before 2.7.x: no route grants a capture permission, and without caller identity any local process
     could read the screen. Like the other gated routes, it is refused until then, with an operator flag.
   - First step: agree in both roadmaps how a frame gets from aethersafha to daimon. Done when selah's client passes
     against a real daimon in a session with aethersafha, and a machine that cannot capture answers 501, never an empty
@@ -254,11 +195,12 @@ Measured 2026-12-22 on a Ryzen 7 5800H, best of 15, on a scratch copy of the loo
 
 **MUST be resolved before enabling any of**: multi-tenant hosting, kavach sandboxing, untrusted
 federation, or external MCP callbacks (bote). Dormant today because no consumer has flipped any of
-those; **P0 the moment one does.** Re-evaluate at every `2.x.0` cut.
+those; **P0 the moment one does.** Re-evaluate at every `2.x.0` cut. Last done for 2.6.0: still dormant, with the
+reasons in [that release's audit](../audit/2026-12-24-agnos-adoption-and-parser-audit.md).
 
 Zero-on-reset and secret hygiene close the *reuse* and *leak* channels but do not **isolate trust
 domains**: one bump allocator still backs every agent. Isolation is the open half and the hard
-prerequisite. Needs 2.6.x to know what a tenant is.
+prerequisite. Needs 2.7.x to know what a tenant is.
 
 ## Beyond (unsequenced)
 

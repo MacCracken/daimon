@@ -219,9 +219,10 @@ fn http_parse_body(buf, len) {
 #     string somewhere (registry keys, argv, audit entries), where it would be
 #     cut at the NUL and stop matching the value daimon checked.
 # Nested values are not interpreted: daimon reads only top-level fields, and
-# forwards nested ones (MCP `arguments`). But since bayan 1.11.1 (daimon 2.5.1)
-# the parser itself refuses a duplicate key at any depth, and a number with a
-# leading zero (`01`), so those bodies are refused too.
+# forwards nested ones (MCP `arguments`). But the parser itself refuses, at any
+# depth, a duplicate key and a number with a leading zero (`01`) since bayan 1.11.1
+# (daimon 2.5.1), and a raw control byte or invalid UTF-8 in a string and a number no
+# double holds (`1e400`) since bayan 1.11.2 (daimon 2.6.0). Those are 400 too.
 # (The checks are json_object_ok, src/error.cyr, shared with agent channel
 # frames since 2.3.3.)
 fn http_body_json(body) {
@@ -311,23 +312,14 @@ fn _http_reason(status) {
     return "Error";
 }
 
-# agnos (2.4.1): daimon writes every answer itself, as the same bytes sandhi
-# would send, through daimon_write_all. sandhi_server_send_response hands each
-# part to the kernel in one write (and through sandhi 1.10.5 ignored a short
-# count; 1.10.6 finishes it with sock_send_all), which fails there twice over:
-# - a detached call's child answers into a pipe (server_detach), a 4080-byte
-#   ring whose write returns short when full, so an answer over 4 KB lost its
-#   tail. The child names its pipe here (http_answer_into_pipe);
-# - a client's receive ring is 2048 bytes and sock_send#48 holds the CPU while
-#   it waits for room, so one larger write to a local client stopped the
-#   machine. daimon_write_all writes in pieces and yields between them.
+# daimon writes every answer itself, as the same bytes sandhi would send, through
+# daimon_write_all (agnos since 2.4.1, Linux since 2.5.6: http_send_response says why).
+# On agnos a detached call's child answers into a pipe of 4080 bytes (server_detach).
+# The child names its pipe here (http_answer_into_pipe), so that an answer the loop has
+# not yet relayed has the call's own deadline and not a client's.
 var _http_pipe_fd = 0 - 1;
 var _http_pipe_deadline = 0;
-#ifdef CYRIUS_TARGET_AGNOS
-var HTTP_SEND_MAX_MS = 30000;   # a socket answer is given up after this
-#else
-var HTTP_SEND_MAX_MS = 10000;   # ... and sooner here: while it is written, the loop waits
-#endif
+var HTTP_SEND_MAX_MS = 10000;   # a client's answer is given up after this: the loop waits for it
 
 fn http_answer_into_pipe(fd, deadline) {
     _http_pipe_fd = fd;
